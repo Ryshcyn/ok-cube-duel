@@ -274,6 +274,33 @@ class TestPluginManifestAndTasks(unittest.TestCase):
         task._execute_select_and_act(state, decision)
         self.assertNotIn((0.82, 0.84), task.clicks)
 
+    def test_2319_dance_misclassification_and_triple4_fallback_recovery(self):
+        """Reproduces 23:20 deadlock: misclassified DANCE on [2, 4, 4, 4] with banked=900 must recover via FATE [3个4]!"""
+        task = CubeDuelBattleTask()
+        task.config = dict(task.default_config)
+        task._detected_core_badge = CoreBadgeArchetype.DANCE
+        task._hud_core_badge_confirmed = False
+
+        dice = [
+            RolledDie(index=i, pip=p, center=(0.40 + i * 0.06, 0.45), selected=False)
+            for i, p in enumerate([2, 4, 4, 4])
+        ]
+        state = BattleState(
+            phase=BattlePhase.PLAYER_SELECT,
+            player_hp=2500,
+            enemy_hp=2000,
+            turn_score=900,
+            active_dice=dice,
+            core_badge=CoreBadgeArchetype.DANCE,
+        )
+        # Under FATE [3个4] adds +400 -> live_score becomes 1300!
+        task._ocr_map = {_k(BattleRegions.TURN_SCORE_VALUE): "1300"}
+        ok = task._try_fallback_recovery(state, task._get_solver())
+        self.assertTrue(ok)
+        self.assertEqual(task._detected_core_badge, CoreBadgeArchetype.FATE)
+        # Clicked all three 4s + settled/rerolled (not stuck picking pair-4!)
+        self.assertEqual(len(task.clicks), 4)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

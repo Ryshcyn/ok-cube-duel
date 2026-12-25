@@ -295,8 +295,9 @@ class CubeDuelBattleTask(TriggerTask):
             self._actuator.reset_watchdog()
             return True
 
-        # Frame-1 HUD visual recognition of Core Badge (7/7) & Collectibles (47/47)
-        if not self._hud_inspected and getattr(self, "frame", None) is not None:
+        # Frame-1 HUD visual recognition of Core Badge (7/7) & Collectibles (47/47);
+        # retry on subsequent frames until Core Badge is confirmed (handles popup fade-out frames!)
+        if (not self._hud_inspected or not self._hud_core_badge_confirmed) and getattr(self, "frame", None) is not None:
             hud_cb = self._recognizer.detect_hud_core_badge(self.frame)
             if hud_cb is not None:
                 self._detected_core_badge = hud_cb
@@ -304,12 +305,13 @@ class CubeDuelBattleTask(TriggerTask):
             hud_badges = self._recognizer.detect_hud_collectibles(self.frame)
             if hud_badges:
                 self._detected_badge_ids = hud_badges
-            self._hud_inspected = True
-            b_names = [self._rules.badges[i].name for i in self._detected_badge_ids if i in self._rules.badges]
-            self.log_info(
-                f"[HUD直认] 核心徽记={self._get_core_badge().value} | 收藏品={b_names or '无'}"
-            )
-            self.info_set("识别核心徽记", self._get_core_badge().value)
+            if not self._hud_inspected or hud_cb is not None:
+                self._hud_inspected = True
+                b_names = [self._rules.badges[i].name for i in self._detected_badge_ids if i in self._rules.badges]
+                self.log_info(
+                    f"[HUD直认] 核心徽记={self._get_core_badge().value} (锁定={self._hud_core_badge_confirmed}) | 收藏品={b_names or '无'}"
+                )
+                self.info_set("识别核心徽记", self._get_core_badge().value)
 
         # Active player states: PLAYER_ROLL or PLAYER_SELECT
         core_badge = self._get_core_badge()
@@ -398,8 +400,8 @@ class CubeDuelBattleTask(TriggerTask):
 
     def _try_fallback_recovery(self, state, solver: BattleSolver) -> bool:
         """Fallback when static rules find no combo yet the game remains in PLAYER_SELECT (>3.5s)."""
-        # 1. Try relaxed Core Badge rules (Resonance pairs / Dance 3-straights)
-        for alt_badge in (CoreBadgeArchetype.RESONANCE, CoreBadgeArchetype.DANCE):
+        # 1. Try standard FATE first (allows triples!), then RESONANCE pairs / DANCE 3-straights
+        for alt_badge in (CoreBadgeArchetype.FATE, CoreBadgeArchetype.RESONANCE, CoreBadgeArchetype.DANCE):
             if alt_badge == state.core_badge:
                 continue
             alt_state = type(state)(
@@ -411,12 +413,15 @@ class CubeDuelBattleTask(TriggerTask):
                 active_dice=state.active_dice,
                 core_badge=alt_badge,
                 is_speed_2x=state.is_speed_2x,
+                weather=state.weather,
             )
             alt_dec = solver.decide(alt_state)
             if alt_dec.action in (ActionType.REROLL, ActionType.SETTLE):
                 self.log_info(f"触发兜底规则({alt_badge.value})恢复操作: {alt_dec.reason}")
-                self._execute_select_and_act(alt_state, alt_dec)
-                return True
+                if self._execute_select_and_act(alt_state, alt_dec):
+                    if not self._hud_core_badge_confirmed and alt_badge == CoreBadgeArchetype.FATE:
+                        self._detected_core_badge = alt_badge
+                    return True
 
         # 2. Live UI probe: if any die is already selected and turn_score > 0, settle safely
         base_score = _parse_int(_ocr_text(self, BattleRegions.TURN_SCORE_VALUE)) or state.turn_score
@@ -437,8 +442,10 @@ class CubeDuelBattleTask(TriggerTask):
                 return True
         return False
 
-    def _execute_select_and_act(self, state, decision) -> None:
-        """Click only the delta dice needed to match `decision.select_indices`, then verify & act."""
+    def _execute_select_and_act(self, state, decision) -> bool:
+        """Click only the delta dice needed to match `decision.select_indices`, then verify & act.
+        Returns True if a valid REROLL/SETTLE action was executed, False if rejected/invalid.
+        """
         target_set = set(decision.select_indices)
         current_selected = {d.index for d in state.active_dice if d.selected}
 
@@ -457,32 +464,46 @@ class CubeDuelBattleTask(TriggerTask):
         live_score = _parse_int(_ocr_text(self, BattleRegions.TURN_SCORE_VALUE))
         no_combo_hint = _ocr_text(self, BattleRegions.NO_COMBO_HINT)
         has_invalid_warning = ("未选中任何得分组合" in no_combo_hint) or ("未选中" in no_combo_hint)
+        # If we just clicked NEW dice on a reroll with banked turn_score > 0 and score did not increase at all,
+        # the newly clicked subset is invalid in-game (e.g. picking 2-of-a-kind under a non-Resonance badge)!
+        score_unchanged_after_new_pick = (
+            bool(to_select)
+            and state.turn_score > 0
+            and live_score is not None
+            and live_score == state.turn_score
+        )
         action = decision.action
-        if (not has_invalid_warning) and live_score is not None and state.enemy_hp is not None and live_score >= state.enemy_hp:
+        if (
+            (not has_invalid_warning)
+            and (not score_unchanged_after_new_pick)
+            and live_score is not None
+            and state.enemy_hp is not None
+            and live_score >= state.enemy_hp
+        ):
             action = ActionType.SETTLE
             self.log_info(f"实测本回合得分 {live_score} >= 敌方HP {state.enemy_hp}，触发斩杀结算")
 
-        # Self-healing: invalid combos either drop live_score to 0 (first roll) OR display
-        # "当前未选中任何得分组合" while keeping previous banked turn_score (reroll).
-        # Guard against green-text OCR misreading a valid score as 0 when target dice are already highlighted!
+        # Self-healing: invalid combos either drop live_score to 0 (first roll), leave banked turn_score
+        # unchanged after picking new dice, OR display "当前未选中任何得分组合".
         already_selected_valid = (
             (not has_invalid_warning)
             and (not click_indices)
             and bool(target_set)
             and all(state.active_dice[i].selected for i in target_set if i < len(state.active_dice))
         )
-        if (live_score == 0 and not already_selected_valid) or has_invalid_warning:
+        if (live_score == 0 and not already_selected_valid) or has_invalid_warning or score_unchanged_after_new_pick:
             if not self._hud_core_badge_confirmed:
                 if self._recover_from_invalid_selection(state, decision):
-                    return
-            elif has_invalid_warning and click_indices:
-                # HUD already confirmed the true Core Badge; do NOT switch badges — unclick wrongly toggled dice
-                self.log_info(f"检测到「当前未选中任何得分组合」(徽记已锁定为 {state.core_badge.value})，等待下一帧重新识别")
-                return
+                    return True
+            elif (has_invalid_warning or score_unchanged_after_new_pick) and click_indices:
+                self.log_info(
+                    f"检测到无效选骰 (live={live_score}, base={state.turn_score}, 徽记锁定={state.core_badge.value})，等待下一帧重新识别"
+                )
+                return False
             self.log_info(
                 f"选骰无效 (live={live_score}, hint={no_combo_hint or '无'})，跳过本次操作等待下一帧重试"
             )
-            return
+            return False
 
         if action == ActionType.SETTLE:
             self.log_info(f"执行结算: {decision.reason} (UI得分={live_score})")
@@ -498,14 +519,16 @@ class CubeDuelBattleTask(TriggerTask):
             self._actuator.click_reroll(self)
             # Wait briefly for reroll animation to begin so next tick does not double-click reroll
             self.sleep(0.55)
+        return True
 
     def _recover_from_invalid_selection(self, state, failed_decision) -> bool:
-        """When UI rejects a combo (live_score == 0, e.g. 3-of-a-kind under 聚响徽记 / 共舞徽记),
-        automatically switch Core Badge archetype, adjust selection delta, and verify live score!"""
+        """When UI rejects a combo (live_score == 0 or unchanged, e.g. 3-of-a-kind under 聚响/共舞),
+        automatically try FATE (standard triples) first, then RESONANCE / DANCE, and verify live score!"""
         solver = self._get_solver()
         cur_selected = set(failed_decision.select_indices)
 
-        for alt_badge in (CoreBadgeArchetype.RESONANCE, CoreBadgeArchetype.DANCE, CoreBadgeArchetype.FATE):
+        # Always try FATE (standard 3-of-a-kind) BEFORE restrictive badges like DANCE/RESONANCE!
+        for alt_badge in (CoreBadgeArchetype.FATE, CoreBadgeArchetype.RESONANCE, CoreBadgeArchetype.DANCE):
             if alt_badge == state.core_badge or alt_badge in self._tried_alt_badges:
                 continue
             alt_state = type(state)(
@@ -536,13 +559,17 @@ class CubeDuelBattleTask(TriggerTask):
 
             new_score = _parse_int(_ocr_text(self, BattleRegions.TURN_SCORE_VALUE))
             new_hint = _ocr_text(self, BattleRegions.NO_COMBO_HINT)
-            if new_score is not None and new_score > 0 and "未选中" not in new_hint:
-                self._detected_core_badge = alt_badge
-                self._tried_alt_badges.clear()
+            score_ok = (new_score is not None and new_score > state.turn_score) if state.turn_score > 0 else (new_score is not None and new_score > 0)
+            if score_ok and "未选中" not in new_hint:
+                # Never lock into restrictive DANCE/RESONANCE solely from universal single-1 / single-5 picks!
+                is_single_only = len(alt_dec.select_indices) == 1 and state.active_dice[alt_dec.select_indices[0]].pip in (1, 5)
+                if not (is_single_only and alt_badge in (CoreBadgeArchetype.DANCE, CoreBadgeArchetype.RESONANCE)):
+                    self._detected_core_badge = alt_badge
+                    self._tried_alt_badges.clear()
+                    self.info_set("识别核心徽记", alt_badge.value)
                 self.log_info(
-                    f"自动纠偏成功！当前实际核心徽记匹配 [{alt_badge.value}]，新得分={new_score}，执行: {alt_dec.reason}"
+                    f"自动纠偏成功！匹配 [{alt_badge.value}]，新得分={new_score}，执行: {alt_dec.reason}"
                 )
-                self.info_set("识别核心徽记", alt_badge.value)
                 action = alt_dec.action
                 if state.enemy_hp is not None and new_score >= state.enemy_hp:
                     action = ActionType.SETTLE
@@ -550,6 +577,7 @@ class CubeDuelBattleTask(TriggerTask):
                     self._actuator.click_settle(self)
                 else:
                     self._actuator.click_reroll(self)
+                    self.sleep(0.55)
                 return True
             cur_selected = target_set
 
