@@ -242,18 +242,22 @@ class BattleRecognizer:
         return tuple(b for b, _ in found_3)
 
     def get_occupied_collectible_centers(self, frame: Optional[np.ndarray]) -> List[Tuple[float, float]]:
-        """Return click centers of bottom-left collectible hex slots (1, 2, or 3 slots)."""
+        """Return exact click centers of bottom-left collectible hex slots (1, 2, or 3 slots)."""
         if frame is None or frame.ndim != 3:
             return []
         has_3 = [self._has_hud_badge_hex(frame, r) for r in BattleRegions.PLAYER_BADGE_ROIS]
-        # PLAYER_BADGE_ROIS order: [0]=Center, [1]=Left, [2]=Right
+        has_2 = [self._has_hud_badge_hex(frame, r) for r in BattleRegions.PLAYER_BADGE_ROIS_2]
+        # Disambiguate 2-slot centered layout vs 3-slot layout via icon_matcher confidence when both trigger
+        if all(has_2) and not all(has_3) and self._icon_matcher.loaded:
+            sc2 = [self._icon_matcher.match_collectible(frame, r, threshold=0.0)[1] for r in BattleRegions.PLAYER_BADGE_ROIS_2]
+            sc3 = [self._icon_matcher.match_collectible(frame, r, threshold=0.0)[1] for r in BattleRegions.PLAYER_BADGE_ROIS]
+            if (sum(sc2) / 2.0) > (sum(sc3) / 3.0) + 0.04:
+                return [(round((r[0] + r[2]) * 0.5, 4), round((r[1] + r[3]) * 0.5, 4)) for r in BattleRegions.PLAYER_BADGE_ROIS_2]
         if has_3[0] and (has_3[1] or has_3[2]):
-            # 3-slot layout: probe all 3 slots left-to-right (even if a dark-interior icon fails bright_ratio)
             ordered = [BattleRegions.PLAYER_BADGE_ROIS[1], BattleRegions.PLAYER_BADGE_ROIS[0], BattleRegions.PLAYER_BADGE_ROIS[2]]
             return [(round((r[0] + r[2]) * 0.5, 4), round((r[1] + r[3]) * 0.5, 4)) for r in ordered]
-        rois_2 = [r for r in BattleRegions.PLAYER_BADGE_ROIS_2 if self._has_hud_badge_hex(frame, r)]
-        if len(rois_2) == 2:
-            return [(round((r[0] + r[2]) * 0.5, 4), round((r[1] + r[3]) * 0.5, 4)) for r in rois_2]
+        if all(has_2):
+            return [(round((r[0] + r[2]) * 0.5, 4), round((r[1] + r[3]) * 0.5, 4)) for r in BattleRegions.PLAYER_BADGE_ROIS_2]
         if has_3[0]:
             r = BattleRegions.PLAYER_BADGE_ROIS[0]
             return [(round((r[0] + r[2]) * 0.5, 4), round((r[1] + r[3]) * 0.5, 4))]
@@ -272,7 +276,7 @@ class BattleRecognizer:
         clicked_any = False
 
         # 1. Click Core Badge icon and OCR right tooltip title + level
-        actuator.click_norm(task, BattleRegions.HUD_CORE_BADGE_CLICK, after_sleep=0.22)
+        actuator.click_norm(task, BattleRegions.HUD_CORE_BADGE_CLICK, after_sleep=0.30)
         clicked_any = True
         actuator.refresh_frame(task)
         title_txt = _ocr_text(task, BattleRegions.HUD_TOOLTIP_TITLE_ROI).replace(" ", "")
@@ -286,15 +290,23 @@ class BattleRecognizer:
             if m_lv:
                 cb_level = max(1, min(3, int(m_lv.group(1))))
 
-        # 2. Click each occupied Collectible slot and OCR exact name
+        # 2. Click each occupied Collectible slot and OCR exact name.
+        # In-game clicking another icon while a tooltip is open may dismiss the old tooltip first;
+        # if OCR is empty or still shows the previous title, click the same slot once more to open it!
         badge_name_to_id = {b.name: bid for bid, b in self._icon_matcher.rules.badges.items()}
+        prev_title = title_txt
         for center in self.get_occupied_collectible_centers(frame):
-            actuator.click_norm(task, center, after_sleep=0.20)
-            clicked_any = True
-            actuator.refresh_frame(task)
-            b_title = _ocr_text(task, BattleRegions.HUD_TOOLTIP_TITLE_ROI).replace(" ", "")
-            if not b_title:
+            b_title = ""
+            for _attempt in range(2):
+                actuator.click_norm(task, center, after_sleep=0.28)
+                clicked_any = True
+                actuator.refresh_frame(task)
+                b_title = _ocr_text(task, BattleRegions.HUD_TOOLTIP_TITLE_ROI).replace(" ", "")
+                if b_title and b_title != prev_title:
+                    break
+            if not b_title or b_title == prev_title:
                 continue
+            prev_title = b_title
             matched_id = None
             for bname, bid in badge_name_to_id.items():
                 if bname == b_title or bname in b_title or b_title in bname:
@@ -305,7 +317,7 @@ class BattleRecognizer:
 
         # 3. Dismiss tooltip card cleanly
         if clicked_any:
-            actuator.click_norm(task, BattleRegions.HUD_TOOLTIP_CLOSE_CLICK, after_sleep=0.18)
+            actuator.click_norm(task, BattleRegions.HUD_TOOLTIP_CLOSE_CLICK, after_sleep=0.20)
             actuator.refresh_frame(task)
 
         return detected_cb, cb_level, tuple(found_badges)

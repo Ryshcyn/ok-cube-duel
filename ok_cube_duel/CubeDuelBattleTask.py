@@ -312,6 +312,7 @@ class CubeDuelBattleTask(TriggerTask):
                 self._hud_inspected = True
                 self.log_info("[特殊效果 倾覆·Ⅳ] 场地无视我方残象徽记与收藏品，已强制切换为基础标准规则 (命运徽记/无收藏品)")
                 self.info_set("识别核心徽记", "已禁用(倾覆·Ⅳ)")
+                self.info_set("识别收藏品", "已禁用(倾覆·Ⅳ)")
         elif (not self._hud_inspected or not self._hud_core_badge_confirmed) and getattr(self, "frame", None) is not None:
             click_cb, click_lv, click_badges = self._recognizer.inspect_hud_by_clicking(self, self._actuator)
             hud_cb = click_cb or self._recognizer.detect_hud_core_badge(self.frame)
@@ -330,7 +331,8 @@ class CubeDuelBattleTask(TriggerTask):
                 self.log_info(
                     f"[{src_tag}] 核心徽记={cb_cn}(等级{self._detected_core_badge_level}, 锁定={self._hud_core_badge_confirmed}) | 收藏品={b_names or '无'}"
                 )
-                self.info_set("识别核心徽记", cb_cn)
+                self.info_set("识别核心徽记", f"{cb_cn}(等级{self._detected_core_badge_level})")
+                self.info_set("识别收藏品", "、".join(b_names) if b_names else "无")
 
         # Active player states: PLAYER_ROLL or PLAYER_SELECT
         core_badge = CoreBadgeArchetype.FATE if self._weather.disable_badges else self._get_core_badge()
