@@ -77,6 +77,7 @@ class CubeDuelBattleTask(TriggerTask):
         self._weather: WeatherModifiers = WeatherModifiers()
         self._weather_inspected: bool = False
         self._detected_core_badge: CoreBadgeArchetype = CoreBadgeArchetype.FATE
+        self._detected_core_badge_level: int = 1
         self._hud_core_badge_confirmed: bool = False
         self._detected_badge_ids: tuple = ()
         self._equipped_dice_pool: tuple = ()
@@ -299,30 +300,35 @@ class CubeDuelBattleTask(TriggerTask):
             self._actuator.reset_watchdog()
             return True
 
-        # Frame-1 HUD visual recognition of Core Badge (7/7) & Collectibles (47/47);
-        # skip when 倾覆·Ⅳ disables player's Core Badge and Collectibles!
+        # Frame-1 HUD confirmation of Core Badge & Collectibles:
+        # 1) Skip when 倾覆·Ⅳ disables player's Core Badge and Collectibles
+        # 2) Otherwise click bottom-left icons to OCR exact tooltip names (100% accurate), falling back to icon matching
         if self._weather.disable_badges:
             if not self._hud_inspected:
                 self._detected_core_badge = CoreBadgeArchetype.FATE
+                self._detected_core_badge_level = 1
                 self._hud_core_badge_confirmed = True
                 self._detected_badge_ids = ()
                 self._hud_inspected = True
                 self.log_info("[特殊效果 倾覆·Ⅳ] 场地无视我方残象徽记与收藏品，已强制切换为基础标准规则 (命运徽记/无收藏品)")
                 self.info_set("识别核心徽记", "已禁用(倾覆·Ⅳ)")
         elif (not self._hud_inspected or not self._hud_core_badge_confirmed) and getattr(self, "frame", None) is not None:
-            hud_cb = self._recognizer.detect_hud_core_badge(self.frame)
+            click_cb, click_lv, click_badges = self._recognizer.inspect_hud_by_clicking(self, self._actuator)
+            hud_cb = click_cb or self._recognizer.detect_hud_core_badge(self.frame)
             if hud_cb is not None:
                 self._detected_core_badge = hud_cb
+                self._detected_core_badge_level = click_lv if click_cb is not None else 1
                 self._hud_core_badge_confirmed = True
-            hud_badges = self._recognizer.detect_hud_collectibles(self.frame)
+            hud_badges = click_badges or self._recognizer.detect_hud_collectibles(self.frame)
             if hud_badges:
                 self._detected_badge_ids = hud_badges
             if not self._hud_inspected or hud_cb is not None:
                 self._hud_inspected = True
                 b_names = [self._rules.badges[i].name for i in self._detected_badge_ids if i in self._rules.badges]
                 cb_cn = CORE_BADGE_CN.get(self._get_core_badge(), self._get_core_badge().value)
+                src_tag = "点击图标实锤" if click_cb is not None else "HUD图像直认"
                 self.log_info(
-                    f"[HUD直认] 核心徽记={cb_cn} (锁定={self._hud_core_badge_confirmed}) | 收藏品={b_names or '无'}"
+                    f"[{src_tag}] 核心徽记={cb_cn}(等级{self._detected_core_badge_level}, 锁定={self._hud_core_badge_confirmed}) | 收藏品={b_names or '无'}"
                 )
                 self.info_set("识别核心徽记", cb_cn)
 

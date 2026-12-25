@@ -301,6 +301,23 @@ class TestPluginManifestAndTasks(unittest.TestCase):
         # Clicked all three 4s + settled/rerolled (not stuck picking pair-4!)
         self.assertEqual(len(task.clicks), 4)
 
+    def test_inspect_hud_by_clicking_reads_badge_level_and_collectibles(self):
+        """Regression test for v1.0.6 AttributeError: inspect_hud_by_clicking must use self._icon_matcher.rules."""
+        import numpy as np
+        task = CubeDuelBattleTask()
+        task.frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        task._ocr_map = {
+            _k(BattleRegions.HUD_TOOLTIP_TITLE_ROI): "深岩徽记",
+            _k(BattleRegions.HUD_TOOLTIP_BODY_ROI): "徽记效果 等级3 单方块1基础分数增加50点",
+        }
+        cb, lv, badges = task._recognizer.inspect_hud_by_clicking(task, task._actuator)
+        self.assertEqual(cb, CoreBadgeArchetype.DEEP_ROCK)
+        self.assertEqual(lv, 3)
+        self.assertEqual(badges, ())
+        # Must click Core Badge icon AND blank close area
+        self.assertEqual(task.clicks[0], (0.1, 0.822))
+        self.assertEqual(task.clicks[-1], (0.5, 0.14))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
