@@ -218,6 +218,23 @@ class TestV2EngineUpgrades(unittest.TestCase):
         self.assertEqual(dec3.select_indices, (2, 3))
         self.assertNotIn(1, dec3.select_indices)  # Dark Gold preserved!
 
+    def test_deep_rock_preserves_dark_green_and_cyan_in_reroll_pool(self):
+        """Under 深岩徽记, when picking single 1/5 to reroll, prefer picking plain/Obsidian 1 and keep 暗绿/翠蓝 in reroll pool!"""
+        dice = [
+            RolledDie(0, 1, (0.35, 0.45), dice_id=80893038),  # 暗绿 (high 1/5 -> keep!)
+            RolledDie(1, 1, (0.41, 0.45), dice_id=80893010),  # 黑曜 (pick this 1!)
+            RolledDie(2, 2, (0.47, 0.45), dice_id=80893009),  # 暗金
+            RolledDie(3, 3, (0.53, 0.45), dice_id=80893033),  # 翠蓝
+            RolledDie(4, 4, (0.59, 0.45), dice_id=80893010),  # 黑曜
+            RolledDie(5, 6, (0.65, 0.45), dice_id=80893036),  # 橙红
+        ]
+        state = BattleState(BattlePhase.PLAYER_SELECT, 4000, 3500, 0, active_dice=dice, core_badge=CoreBadgeArchetype.DEEP_ROCK)
+        dec = self.solver.decide(state)
+        self.assertEqual(dec.action, ActionType.REROLL)
+        # If picking only 1 die (single 1), must pick index 1 (黑曜) and preserve index 0 (暗绿) in reroll pool!
+        if len(dec.select_indices) == 1:
+            self.assertEqual(dec.select_indices, (1,))
+
 
 @unittest.skipUnless(FRAMES_DIR.exists(), "Local 1080p gameplay frames not available")
 class TestV2RealFrameVision(unittest.TestCase):

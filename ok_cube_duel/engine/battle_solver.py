@@ -348,12 +348,27 @@ class BattleSolver:
             # Strategic reroll-pool preservation bonuses for special dice left unselected
             reroll_synergy = 0.0
             if action == ActionType.REROLL and choice.remaining_dice >= 1:
-                if choice.remaining_dice >= 2 and 80893009 in rem_ids:  # 暗金方块: 重投复制随机点数
-                    reroll_synergy += 180.0 if state.core_badge == CoreBadgeArchetype.RESONANCE else 90.0
+                if choice.remaining_dice >= 2 and dark_gold_active_in_rem:  # 暗金方块: 重投复制随机点数
+                    reroll_synergy += 180.0 if state.core_badge == CoreBadgeArchetype.RESONANCE else 95.0
+                # Standard-triple badges (深岩/命运/灵药/热焰/不夜): leaving 暗金 + 2x 黑曜 (3 dice)
+                # gives very high 3-of-a-kind Hot Dice probability (50% Obsidian match + Dark Gold copy)!
+                if (
+                    state.core_badge not in (CoreBadgeArchetype.RESONANCE, CoreBadgeArchetype.DANCE)
+                    and choice.remaining_dice == 3
+                    and dark_gold_active_in_rem
+                    and rem_ids.count(80893010) >= 2
+                ):
+                    reroll_synergy += 160.0
                 if choice.remaining_dice >= 2 and 80893014 in rem_ids:  # 星痕方块: 1点万能
                     reroll_synergy += 60.0
-                if 80893038 in rem_ids:  # 暗绿方块: 高1/5率降低空掷风险
-                    reroll_synergy += 40.0 * rem_ids.count(80893038)
+                if 80893038 in rem_ids:  # 暗绿方块: 高1/5率降低空掷风险 (深岩流核心留骰!)
+                    w_dg = 85.0 if state.core_badge == CoreBadgeArchetype.DEEP_ROCK else 40.0
+                    reroll_synergy += w_dg * rem_ids.count(80893038)
+                if 80893033 in rem_ids and state.core_badge == CoreBadgeArchetype.DEEP_ROCK:  # 翠蓝方块: 高奇数(1/3/5)
+                    reroll_synergy += 55.0 * rem_ids.count(80893033)
+                # Turn 2 burst window under 律令·Ⅺ (odd turns penalized) + 气泡陷阱 (80895027, first 2 turns +10%)
+                if w.odd_turn_penalty and state.turn_number == 2 and 80895027 in (state.equipped_badge_ids or ()):
+                    reroll_synergy += 65.0
                 if any(d.dice_id == 80893035 and d.pip in (1, 5) for d in rem_dice):  # 深黄方块锁1/5
                     reroll_synergy += 70.0
                 if state.core_badge == CoreBadgeArchetype.RESONANCE and rem_ids.count(80893010) >= 2:  # 双黑曜50%同点

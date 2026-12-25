@@ -14,7 +14,7 @@ _✨ OK-WW「命运博弈」插件 · 方块对决自动对局托管 / 全徽记
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license">
 </a>
 <a href="https://github.com/Ryshcyn/ok-cube-duel/releases">
-  <img src="https://img.shields.io/badge/version-v1.0.2-orange.svg" alt="release">
+  <img src="https://img.shields.io/badge/version-v1.0.3-orange.svg" alt="release">
 </a>
 <img src="https://img.shields.io/badge/OK--WW-v3.8.4%2B-brightgreen.svg" alt="ok-ww">
 <img src="https://img.shields.io/badge/platform-Windows-blue.svg" alt="platform">

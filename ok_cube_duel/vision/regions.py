@@ -77,5 +77,5 @@ class BattleRegions:
 
     # Pre-battle / Challenge details (used to know we are OUT_OF_BATTLE & passively read player's 6 dice)
     CHALLENGE_START_BTN: Rect = (0.38, 0.87, 0.62, 0.95)
-    CHALLENGE_PLAYER_DICE_XS: Tuple[float, ...] = (0.172, 0.207, 0.243, 0.279, 0.315, 0.351)
-    CHALLENGE_PLAYER_DICE_Y: float = 0.610
+    CHALLENGE_PLAYER_DICE_XS: Tuple[float, ...] = (0.168, 0.204, 0.240, 0.276, 0.312, 0.348)
+    CHALLENGE_PLAYER_DICE_Y: float = 0.575
