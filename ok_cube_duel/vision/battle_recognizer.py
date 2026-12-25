@@ -182,7 +182,7 @@ class BattleRecognizer:
         """Directly identify the player's equipped Core Badge from the bottom-left HUD hexagon."""
         if frame is None or not self._icon_matcher.loaded:
             return None
-        cid, sc = self._icon_matcher.match_core_badge(frame, BattleRegions.PLAYER_CORE_BADGE_ROI, threshold=0.42)
+        cid, sc = self._icon_matcher.match_core_badge(frame, BattleRegions.PLAYER_CORE_BADGE_ROI, threshold=0.24)
         if cid is not None and cid in ARCHETYPE_BY_CORE_BADGE_ID:
             return ARCHETYPE_BY_CORE_BADGE_ID[cid]
         return None

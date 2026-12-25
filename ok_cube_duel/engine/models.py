@@ -34,6 +34,8 @@ ARCHETYPE_BY_NAME: Dict[str, CoreBadgeArchetype] = {
     "不夜徽记": CoreBadgeArchetype.SLEEPLESS,
 }
 
+CORE_BADGE_CN: Dict[CoreBadgeArchetype, str] = {v: k for k, v in ARCHETYPE_BY_NAME.items()}
+
 
 class BattlePhase(str, Enum):
     OUT_OF_BATTLE = "out_of_battle"

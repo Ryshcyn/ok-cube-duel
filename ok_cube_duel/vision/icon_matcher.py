@@ -206,6 +206,9 @@ class IconMatcher:
         self.core_badge_ids = [int(x) for x in data["core_badge_ids"]]
         self.core_badge_grays = data["core_badge_grays"].astype(np.float32)
         self.core_badge_masks = data["core_badge_masks"]
+        self.core_badge_edges = np.array(
+            [self._grad_mag(g) for g in self.core_badge_grays], dtype=np.float32
+        )
 
         self.badge_ids = [int(x) for x in data["badge_ids"]]
         self.badge_grays = data["badge_grays"].astype(np.float32)
@@ -284,16 +287,54 @@ class IconMatcher:
                         best_id = item_id
         return best_id, best_score
 
+    @staticmethod
+    def _grad_mag(gray: np.ndarray) -> np.ndarray:
+        gx = np.abs(np.diff(gray, axis=1, prepend=gray[:, :1]))
+        gy = np.abs(np.diff(gray, axis=0, prepend=gray[:1, :]))
+        return np.hypot(gx, gy)
+
     def match_core_badge(
-        self, frame: np.ndarray, roi: Rect, threshold: float = 0.42
+        self, frame: np.ndarray, roi: Rect, threshold: float = 0.24
     ) -> Tuple[Optional[int], float]:
+        """Multi-scale grayscale + edge-gradient NCC matcher robust to L2/L3 glow and aura effects."""
         if not self.loaded or frame is None or self.core_badge_grays is None:
             return None, -1.0
         patch = _crop_norm(frame, roi)
-        cid, sc = self._best_masked_match(
-            patch, self.core_badge_ids, self.core_badge_grays, self.core_badge_masks, shifts=(-4, -2, 0, 2, 4)
-        )
-        return (cid, sc) if sc >= threshold else (None, sc)
+        if patch.size == 0 or not self.core_badge_ids:
+            return None, -1.0
+        th, tw = self.core_badge_grays.shape[1], self.core_badge_grays.shape[2]
+        pg = _bgr_to_gray(patch)
+        pe = self._grad_mag(pg)
+        best_per_id: Dict[int, float] = {}
+        for scale in (0.92, 1.0, 1.08):
+            sh, sw = int(round(th * scale)), int(round(tw * scale))
+            pad = 6
+            bg_g = _resize_gray(pg, sh + 2 * pad, sw + 2 * pad)
+            bg_e = _resize_gray(pe, sh + 2 * pad, sw + 2 * pad)
+            cy0 = (bg_g.shape[0] - th) // 2
+            cx0 = (bg_g.shape[1] - tw) // 2
+            for dy in (-4, -2, 0, 2, 4):
+                for dx in (-4, -2, 0, 2, 4):
+                    y0 = max(0, min(bg_g.shape[0] - th, cy0 + dy))
+                    x0 = max(0, min(bg_g.shape[1] - tw, cx0 + dx))
+                    sg = bg_g[y0 : y0 + th, x0 : x0 + tw]
+                    se = bg_e[y0 : y0 + th, x0 : x0 + tw]
+                    for i, cid in enumerate(self.core_badge_ids):
+                        m = self.core_badge_masks[i]
+                        sc_g = _masked_ncc_score(sg, self.core_badge_grays[i], m)
+                        sc_e = _masked_ncc_score(se, self.core_badge_edges[i], m)
+                        sc = 0.50 * sc_g + 0.50 * sc_e
+                        if sc > best_per_id.get(cid, -1.0):
+                            best_per_id[cid] = sc
+        ranked = sorted(((sc, cid) for cid, sc in best_per_id.items()), reverse=True)
+        if not ranked:
+            return None, -1.0
+        top1_sc, top1_id = ranked[0]
+        top2_sc = ranked[1][0] if len(ranked) > 1 else -1.0
+        margin = top1_sc - top2_sc
+        if top1_sc >= threshold and (margin >= 0.06 or top1_sc >= 0.34):
+            return top1_id, top1_sc
+        return None, top1_sc
 
     def match_collectible(
         self, frame: np.ndarray, roi: Rect, threshold: float = 0.52

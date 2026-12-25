@@ -12,6 +12,7 @@ try:
         ARCHETYPE_BY_NAME,
         ActionType,
         BattlePhase,
+        CORE_BADGE_CN,
         CoreBadgeArchetype,
         WeatherModifiers,
     )
@@ -27,6 +28,7 @@ except ImportError:
         ARCHETYPE_BY_NAME,
         ActionType,
         BattlePhase,
+        CORE_BADGE_CN,
         CoreBadgeArchetype,
         WeatherModifiers,
     )
@@ -235,7 +237,7 @@ class CubeDuelBattleTask(TriggerTask):
             self._load_last_loadout()
             self._actuator.reset_watchdog()
             self.log_info(
-                f"检测到进入方块对决战斗 (phase={phase.value}, 初始徽记={self._get_core_badge().value})，开始自动托管"
+                f"检测到进入方块对决战斗 (phase={phase.value}, 初始徽记={CORE_BADGE_CN.get(self._get_core_badge(), self._get_core_badge().value)})，开始自动托管"
             )
 
         # Handle battle-start special effect popup ("点击任意空白处继续") -> read weather first!
@@ -308,10 +310,11 @@ class CubeDuelBattleTask(TriggerTask):
             if not self._hud_inspected or hud_cb is not None:
                 self._hud_inspected = True
                 b_names = [self._rules.badges[i].name for i in self._detected_badge_ids if i in self._rules.badges]
+                cb_cn = CORE_BADGE_CN.get(self._get_core_badge(), self._get_core_badge().value)
                 self.log_info(
-                    f"[HUD直认] 核心徽记={self._get_core_badge().value} (锁定={self._hud_core_badge_confirmed}) | 收藏品={b_names or '无'}"
+                    f"[HUD直认] 核心徽记={cb_cn} (锁定={self._hud_core_badge_confirmed}) | 收藏品={b_names or '无'}"
                 )
-                self.info_set("识别核心徽记", self._get_core_badge().value)
+                self.info_set("识别核心徽记", cb_cn)
 
         # Active player states: PLAYER_ROLL or PLAYER_SELECT
         core_badge = self._get_core_badge()
@@ -417,7 +420,7 @@ class CubeDuelBattleTask(TriggerTask):
             )
             alt_dec = solver.decide(alt_state)
             if alt_dec.action in (ActionType.REROLL, ActionType.SETTLE):
-                self.log_info(f"触发兜底规则({alt_badge.value})恢复操作: {alt_dec.reason}")
+                self.log_info(f"触发兜底规则({CORE_BADGE_CN.get(alt_badge, alt_badge.value)})恢复操作: {alt_dec.reason}")
                 if self._execute_select_and_act(alt_state, alt_dec):
                     if not self._hud_core_badge_confirmed and alt_badge == CoreBadgeArchetype.FATE:
                         self._detected_core_badge = alt_badge
@@ -497,7 +500,7 @@ class CubeDuelBattleTask(TriggerTask):
                     return True
             elif (has_invalid_warning or score_unchanged_after_new_pick) and click_indices:
                 self.log_info(
-                    f"检测到无效选骰 (live={live_score}, base={state.turn_score}, 徽记锁定={state.core_badge.value})，等待下一帧重新识别"
+                    f"检测到无效选骰 (live={live_score}, base={state.turn_score}, 徽记锁定={CORE_BADGE_CN.get(state.core_badge, state.core_badge.value)})，等待下一帧重新识别"
                 )
                 return False
             self.log_info(
@@ -563,12 +566,13 @@ class CubeDuelBattleTask(TriggerTask):
             if score_ok and "未选中" not in new_hint:
                 # Never lock into restrictive DANCE/RESONANCE solely from universal single-1 / single-5 picks!
                 is_single_only = len(alt_dec.select_indices) == 1 and state.active_dice[alt_dec.select_indices[0]].pip in (1, 5)
+                alt_cn = CORE_BADGE_CN.get(alt_badge, alt_badge.value)
                 if not (is_single_only and alt_badge in (CoreBadgeArchetype.DANCE, CoreBadgeArchetype.RESONANCE)):
                     self._detected_core_badge = alt_badge
                     self._tried_alt_badges.clear()
-                    self.info_set("识别核心徽记", alt_badge.value)
+                    self.info_set("识别核心徽记", alt_cn)
                 self.log_info(
-                    f"自动纠偏成功！匹配 [{alt_badge.value}]，新得分={new_score}，执行: {alt_dec.reason}"
+                    f"自动纠偏成功！匹配 [{alt_cn}]，新得分={new_score}，执行: {alt_dec.reason}"
                 )
                 action = alt_dec.action
                 if state.enemy_hp is not None and new_score >= state.enemy_hp:
