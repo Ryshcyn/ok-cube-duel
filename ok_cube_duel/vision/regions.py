@@ -75,7 +75,11 @@ class BattleRegions:
     TUTORIAL_LEFT_PANEL: Rect = (0.03, 0.04, 0.36, 0.55)
     TUTORIAL_CLOSE_CLICK: Point = (0.945, 0.060)
 
-    # Pre-battle / Challenge details (used to know we are OUT_OF_BATTLE & passively read player's 6 dice)
+    # Right-side detail tooltip popup when clicking bottom-left Core Badge or Collectible icons
+    HUD_CORE_BADGE_CLICK: Point = (0.100, 0.822)
+    HUD_TOOLTIP_TITLE_ROI: Rect = (0.725, 0.145, 0.880, 0.205)
+    HUD_TOOLTIP_BODY_ROI: Rect = (0.725, 0.330, 0.945, 0.560)
+    HUD_TOOLTIP_CLOSE_CLICK: Point = (0.500, 0.140)
     CHALLENGE_START_BTN: Rect = (0.38, 0.87, 0.62, 0.95)
     CHALLENGE_PLAYER_DICE_XS: Tuple[float, ...] = (0.168, 0.204, 0.240, 0.276, 0.312, 0.348)
     CHALLENGE_PLAYER_DICE_Y: float = 0.575
