@@ -50,6 +50,7 @@ def parse_weather(name_text: str, desc_text: str = "") -> WeatherModifiers:
     prefer_single_die = False
     odd_turn_penalty = False
     early_turns_penalty = False
+    disable_badges = False
 
     # 1. 倾覆·Ⅰ: 每次选取方块的数量必须大于1
     if n in ("倾覆I", "倾覆1") or "必须大于1" in d or "仅1枚可以选取" in d:
@@ -108,6 +109,10 @@ def parse_weather(name_text: str, desc_text: str = "") -> WeatherModifiers:
     if n in ("丰饶XII", "丰饶12") or ("前两回合" in d and "降低" in d):
         early_turns_penalty = True
 
+    # 15. 倾覆·Ⅳ: 对手无视我方装备的「残象徽记」和「收藏品」效果
+    if n in ("倾覆IV", "倾覆4") or ("无视我方" in d and ("徽记" in d or "收藏品" in d)):
+        disable_badges = True
+
     # Extract concise display name if name_text was noisy
     display_name = raw_name
     if not display_name and d:
@@ -132,4 +137,5 @@ def parse_weather(name_text: str, desc_text: str = "") -> WeatherModifiers:
         prefer_single_die=prefer_single_die,
         odd_turn_penalty=odd_turn_penalty,
         early_turns_penalty=early_turns_penalty,
+        disable_badges=disable_badges,
     )

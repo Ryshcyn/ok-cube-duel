@@ -177,6 +177,8 @@ class CubeDuelBattleTask(TriggerTask):
             flags.append("空掷高伤保守")
         if w.reroll_halve_risk:
             flags.append("重投减半保守")
+        if w.disable_badges:
+            flags.append("禁用我方残象徽记与收藏品")
         if w.require_hot_dice_to_kill:
             flags.append("需连击斩杀")
         desc = "、".join(flags) if flags else "无特殊选骰限制"
@@ -298,8 +300,16 @@ class CubeDuelBattleTask(TriggerTask):
             return True
 
         # Frame-1 HUD visual recognition of Core Badge (7/7) & Collectibles (47/47);
-        # retry on subsequent frames until Core Badge is confirmed (handles popup fade-out frames!)
-        if (not self._hud_inspected or not self._hud_core_badge_confirmed) and getattr(self, "frame", None) is not None:
+        # skip when 倾覆·Ⅳ disables player's Core Badge and Collectibles!
+        if self._weather.disable_badges:
+            if not self._hud_inspected:
+                self._detected_core_badge = CoreBadgeArchetype.FATE
+                self._hud_core_badge_confirmed = True
+                self._detected_badge_ids = ()
+                self._hud_inspected = True
+                self.log_info("[特殊效果 倾覆·Ⅳ] 场地无视我方残象徽记与收藏品，已强制切换为基础标准规则 (命运徽记/无收藏品)")
+                self.info_set("识别核心徽记", "已禁用(倾覆·Ⅳ)")
+        elif (not self._hud_inspected or not self._hud_core_badge_confirmed) and getattr(self, "frame", None) is not None:
             hud_cb = self._recognizer.detect_hud_core_badge(self.frame)
             if hud_cb is not None:
                 self._detected_core_badge = hud_cb
@@ -317,7 +327,8 @@ class CubeDuelBattleTask(TriggerTask):
                 self.info_set("识别核心徽记", cb_cn)
 
         # Active player states: PLAYER_ROLL or PLAYER_SELECT
-        core_badge = self._get_core_badge()
+        core_badge = CoreBadgeArchetype.FATE if self._weather.disable_badges else self._get_core_badge()
+        active_badge_ids = () if self._weather.disable_badges else self._detected_badge_ids
         active_pool = self._session_dice_pool or self._equipped_dice_pool
         blazing = (
             self._recognizer.detect_hud_blazing_state(getattr(self, "frame", None))
@@ -328,7 +339,7 @@ class CubeDuelBattleTask(TriggerTask):
             self,
             core_badge=core_badge,
             weather=self._weather,
-            equipped_badge_ids=self._detected_badge_ids,
+            equipped_badge_ids=active_badge_ids,
             equipped_dice_pool=active_pool,
             blazing_state=blazing,
             benefit_marks=self._benefit_marks,

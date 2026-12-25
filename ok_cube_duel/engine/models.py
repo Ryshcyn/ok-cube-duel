@@ -149,6 +149,7 @@ class WeatherModifiers:
     prefer_single_die: bool = False
     odd_turn_penalty: bool = False
     early_turns_penalty: bool = False
+    disable_badges: bool = False
 
 
 @dataclass
