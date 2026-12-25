@@ -316,7 +316,7 @@ class TestPluginManifestAndTasks(unittest.TestCase):
         self.assertEqual(badges, ())
         # Must click Core Badge icon AND blank close area
         self.assertEqual(task.clicks[0], (0.1, 0.822))
-        self.assertEqual(task.clicks[-1], (0.5, 0.14))
+        self.assertEqual(task.clicks[-1], (0.5, 0.35))
 
 
 if __name__ == "__main__":

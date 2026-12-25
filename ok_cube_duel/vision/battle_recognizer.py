@@ -269,7 +269,11 @@ class BattleRecognizer:
         ]
 
     def inspect_hud_by_clicking(self, task, actuator) -> Tuple[Optional[CoreBadgeArchetype], int, Tuple[int, ...]]:
-        """Click bottom-left Core Badge & occupied Collectible icons to OCR exact names & level from right tooltip."""
+        """Click fixed bottom-left Core Badge & Collectible hex centers to OCR exact names & level.
+
+        Always dismisses an open tooltip on blank space before clicking the next icon so every
+        occupied slot opens cleanly in a single click (never double-clicking the same icon).
+        """
         import re
         frame = getattr(task, "frame", None)
         if frame is None:
@@ -278,11 +282,47 @@ class BattleRecognizer:
         detected_cb: Optional[CoreBadgeArchetype] = None
         cb_level = 1
         found_badges: List[int] = []
-        clicked_any = False
+        badge_name_to_id = {b.name: bid for bid, b in self._icon_matcher.rules.badges.items()}
 
-        # 1. Click Core Badge icon and OCR right tooltip title + level
-        actuator.click_norm(task, BattleRegions.HUD_CORE_BADGE_CLICK, after_sleep=0.30)
-        clicked_any = True
+        def _dismiss_tooltip():
+            for _ in range(2):
+                actuator.click_norm(task, BattleRegions.HUD_TOOLTIP_CLOSE_CLICK, after_sleep=0.26)
+                actuator.refresh_frame(task)
+                if not _ocr_text(task, BattleRegions.HUD_TOOLTIP_TITLE_ROI).replace(" ", ""):
+                    break
+
+        def _probe_collectible_slot(roi: Rect) -> bool:
+            """Click one fixed hex center; if a tooltip opens, match & record it and close cleanly."""
+            center = (round((roi[0] + roi[2]) * 0.5, 4), round((roi[1] + roi[3]) * 0.5, 4))
+            actuator.click_norm(task, center, after_sleep=0.30)
+            actuator.refresh_frame(task)
+            b_title = _ocr_text(task, BattleRegions.HUD_TOOLTIP_TITLE_ROI).replace(" ", "")
+            if not b_title:
+                return False
+            matched_id = None
+            for bname, bid in badge_name_to_id.items():
+                if bname == b_title or bname in b_title or b_title in bname:
+                    matched_id = bid
+                    break
+            if matched_id is None and len(b_title) >= 2:
+                best_overlap = 0
+                for bname, bid in badge_name_to_id.items():
+                    if abs(len(bname) - len(b_title)) <= 1:
+                        ov = len(set(bname) & set(b_title))
+                        if ov >= max(2, len(bname) - 1) and ov > best_overlap:
+                            best_overlap = ov
+                            matched_id = bid
+            if matched_id is None and self._icon_matcher.loaded:
+                fb_id, _ = self._icon_matcher.match_collectible(frame, roi, threshold=0.45)
+                if fb_id is not None:
+                    matched_id = fb_id
+            if matched_id is not None and matched_id not in found_badges:
+                found_badges.append(matched_id)
+            _dismiss_tooltip()
+            return True
+
+        # 1. Click fixed Core Badge center and OCR title + level
+        actuator.click_norm(task, BattleRegions.HUD_CORE_BADGE_CLICK, after_sleep=0.26)
         actuator.refresh_frame(task)
         title_txt = _ocr_text(task, BattleRegions.HUD_TOOLTIP_TITLE_ROI).replace(" ", "")
         for cname, arch in ARCHETYPE_BY_NAME.items():
@@ -294,48 +334,22 @@ class BattleRecognizer:
             m_lv = re.search(r"等级\s*(\d)", body_txt)
             if m_lv:
                 cb_level = max(1, min(3, int(m_lv.group(1))))
+        if title_txt:
+            _dismiss_tooltip()
 
-        # 2. Click each occupied Collectible slot and OCR exact name, with per-slot icon_matcher fallback
-        # if OCR mangles rare characters (e.g. 萃能晶体)!
-        badge_name_to_id = {b.name: bid for bid, b in self._icon_matcher.rules.badges.items()}
-        prev_title = title_txt
-        for roi in self.get_occupied_collectible_rois(frame):
-            center = (round((roi[0] + roi[2]) * 0.5, 4), round((roi[1] + roi[3]) * 0.5, 4))
-            b_title = ""
-            for _attempt in range(2):
-                actuator.click_norm(task, center, after_sleep=0.28)
-                clicked_any = True
-                actuator.refresh_frame(task)
-                b_title = _ocr_text(task, BattleRegions.HUD_TOOLTIP_TITLE_ROI).replace(" ", "")
-                if b_title and b_title != prev_title:
-                    break
-            matched_id = None
-            if b_title and b_title != prev_title:
-                prev_title = b_title
-                for bname, bid in badge_name_to_id.items():
-                    if bname == b_title or bname in b_title or b_title in bname:
-                        matched_id = bid
-                        break
-                if matched_id is None and len(b_title) >= 2:
-                    best_overlap = 0
-                    for bname, bid in badge_name_to_id.items():
-                        if abs(len(bname) - len(b_title)) <= 1:
-                            ov = len(set(bname) & set(b_title))
-                            if ov >= max(2, len(bname) - 1) and ov > best_overlap:
-                                best_overlap = ov
-                                matched_id = bid
-            if matched_id is None and self._icon_matcher.loaded:
-                # Per-slot visual fallback when OCR fails on rare characters
-                fb_id, fb_sc = self._icon_matcher.match_collectible(frame, roi, threshold=0.45)
-                if fb_id is not None:
-                    matched_id = fb_id
-            if matched_id is not None and matched_id not in found_badges:
-                found_badges.append(matched_id)
+        # 2. Directly click the 3 fixed 3-slot/1-slot hex centers (Left, Center, Right) —
+        # no fragile hex brightness filtering! Empty slots simply do nothing.
+        slot_left = BattleRegions.PLAYER_BADGE_ROIS[1]
+        slot_center = BattleRegions.PLAYER_BADGE_ROIS[0]
+        slot_right = BattleRegions.PLAYER_BADGE_ROIS[2]
+        hit_left = _probe_collectible_slot(slot_left)
+        hit_center = _probe_collectible_slot(slot_center)
+        hit_right = _probe_collectible_slot(slot_right)
 
-        # 3. Dismiss tooltip card cleanly
-        if clicked_any:
-            actuator.click_norm(task, BattleRegions.HUD_TOOLTIP_CLOSE_CLICK, after_sleep=0.20)
-            actuator.refresh_frame(task)
+        # 3. If Center was empty (or fewer than 2 hits), also probe the 2 fixed 2-slot centered hexes
+        if not hit_center or (len(found_badges) < 2 and not (hit_left and hit_right)):
+            for roi2 in BattleRegions.PLAYER_BADGE_ROIS_2:
+                _probe_collectible_slot(roi2)
 
         return detected_cb, cb_level, tuple(found_badges)
 
