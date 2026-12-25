@@ -163,6 +163,7 @@ class BattleState:
     elixir_pip: Optional[int] = None
     blazing_state: bool = False
     benefit_marks: int = 0
+    hot_dice_triggered: bool = False
     turn_number: int = 1
     weather: WeatherModifiers = field(default_factory=WeatherModifiers)
     core_badge_level: int = 1

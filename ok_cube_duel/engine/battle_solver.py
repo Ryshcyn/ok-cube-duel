@@ -206,11 +206,12 @@ class BattleSolver:
         best_decision: Optional[BattleDecision] = None
         best_value = -1e9
 
-        # Anti-"single-1 spam": outside 深岩徽记, if a clean >=200pt multi-die combo exists (pair/triple/straight),
+        # Anti-"single-1 spam": outside 深岩徽记, if a clean multi-die combo exists (pair/triple/straight),
         # penalize bare single-die 单1/单5 picks so we bank real combos instead of gambling on 1 extra die!
+        min_strong_gain = 100 if state.core_badge == CoreBadgeArchetype.RESONANCE else 200
         has_clean_strong_combo = any(
             len(c.die_indices) >= 2
-            and c.gain_score >= 200
+            and c.gain_score >= min_strong_gain
             and not any(state.active_dice[i].debuffed or (state.active_dice[i].pip in w.penalized_pips) for i in c.die_indices)
             for c in choices
         )
@@ -220,6 +221,7 @@ class BattleSolver:
             picked_set = set(choice.die_indices)
             rem_dice = [d for d in state.active_dice if d.index not in picked_set]
             rem_ids = [d.dice_id for d in rem_dice if d.dice_id]
+            dark_gold_active_in_rem = (not state.hot_dice_triggered) and (80893009 in rem_ids)
 
             # Special-die 1-die zero-bust guarantee:
             # 钻石方块·一 (80893027, benefit_marks>=2) or 深黄方块 (80893035, pip in 1/5) -> safe 1-die reroll!
@@ -230,6 +232,26 @@ class BattleSolver:
                     or any(d.dice_id == 80893035 and d.pip in (1, 5) for d in rem_dice)
                 )
             )
+            # 聚响徽记 + 暗金方块 (80893009, before Hot Dice):
+            # Leaving Dark Gold + 1 other die (remaining_dice == 2) GUARANTEES a pair -> 0% bust + 100% Hot Dice!
+            guaranteed_dg_hot_dice = (
+                state.core_badge == CoreBadgeArchetype.RESONANCE
+                and choice.remaining_dice == 2
+                and dark_gold_active_in_rem
+            )
+            # Leaving Dark Gold + >=2 other dice (remaining_dice >= 3) under RESONANCE -> 0% bust (guaranteed pair)!
+            guaranteed_dg_no_bust = (
+                state.core_badge == CoreBadgeArchetype.RESONANCE
+                and choice.remaining_dice >= 3
+                and dark_gold_active_in_rem
+            )
+            # 聚响徽记 + >=2 黑曜方块 left at remaining_dice == 2 -> ~50%+ direct pair Hot Dice, very low bust!
+            obsidian_pair_two_dice = (
+                state.core_badge == CoreBadgeArchetype.RESONANCE
+                and choice.remaining_dice == 2
+                and rem_ids.count(80893010) >= 2
+            )
+
             eff_remaining = 3 if safe_one_die else choice.remaining_dice
 
             action, value, reason = self.evaluate_reroll_vs_settle(
@@ -241,7 +263,37 @@ class BattleSolver:
                 weather=w,
                 equipped_badge_ids=state.equipped_badge_ids,
             )
-            if safe_one_die and action == ActionType.SETTLE and not (state.enemy_hp and projected >= state.enemy_hp):
+            is_lethal = (
+                not w.require_hot_dice_to_kill
+                and state.enemy_hp is not None
+                and state.enemy_hp > 0
+                and projected >= state.enemy_hp
+                and projected >= w.min_settle_score
+            )
+            if guaranteed_dg_hot_dice and not is_lethal:
+                # 0% bust + guaranteed pair (~250 with L3) + guaranteed 6-dice Hot Dice (~550)
+                dg_ev = float(projected + 250 + 550 * RISK_PROFILE_FACTOR[self.risk_profile])
+                if w.reroll_halve_risk:
+                    dg_ev = float(projected * 0.85 + 250 + 400)
+                action = ActionType.REROLL
+                value = dg_ev
+                reason = f"留暗金+1骰必出对子触发全消连击 (当前{projected}, 期望{dg_ev:.0f})"
+            elif guaranteed_dg_no_bust and not is_lethal:
+                # 0% bust because Dark Gold guarantees at least 1 pair
+                next_ev = self._next_ev(choice.remaining_dice, state.core_badge) * RISK_PROFILE_FACTOR[self.risk_profile]
+                dg_ev = float((projected * 0.85 if w.reroll_halve_risk else projected) + next_ev)
+                if dg_ev > value:
+                    action = ActionType.REROLL
+                    value = dg_ev
+                    reason = f"留暗金剩{choice.remaining_dice}骰保底出对重投 (当前{projected}, 期望{dg_ev:.0f})"
+            elif obsidian_pair_two_dice and not is_lethal and not w.high_bust_penalty:
+                # 2 Obsidian dice: ~50% direct pair Hot Dice + 1/5 fallback -> bust ~0.16, strong Hot Dice upside
+                obs_ev = 0.84 * (projected + 340.0 * RISK_PROFILE_FACTOR[self.risk_profile])
+                if obs_ev > float(projected):
+                    action = ActionType.REROLL
+                    value = obs_ev
+                    reason = f"留双黑曜剩2骰高概率出对连击 (期望{obs_ev:.0f} > 结算{projected})"
+            elif safe_one_die and action == ActionType.SETTLE and not is_lethal:
                 action = ActionType.REROLL
                 value = float(projected + 180)
                 reason = f"剩1骰必出计分点(钻石/深黄保底)，安全重投连击 (当前{projected})"

@@ -42,10 +42,10 @@ class TestScoringEngine(unittest.TestCase):
         self.assertEqual(self.scoring.score_exact_subset((1, 4, 4, 4, 5))[0], 550)
 
     def test_resonance_pairs_and_disabled_triples(self):
-        # 聚响徽记: pairs score, triples disabled
+        # 聚响徽记: pairs score (+50 pure-pair L3 bonus), triples disabled
         res_pair = self.scoring.score_exact_subset((4, 4), CoreBadgeArchetype.RESONANCE)
         self.assertIsNotNone(res_pair)
-        self.assertEqual(res_pair[0], 200)
+        self.assertEqual(res_pair[0], 250)
         # Triple 4 cannot form exact subset under Resonance (3rd 4 is dead)
         self.assertIsNone(self.scoring.score_exact_subset((4, 4, 4), CoreBadgeArchetype.RESONANCE))
 

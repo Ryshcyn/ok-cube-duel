@@ -186,6 +186,38 @@ class TestV2EngineUpgrades(unittest.TestCase):
         dec_d = self.solver.decide(state_d)
         self.assertEqual(dec_d.action, ActionType.SETTLE)
 
+    def test_resonance_leaves_dark_gold_with_one_die_for_guaranteed_hot_dice(self):
+        """Reproduces 对子.mp4 图1 & 图3: always pick non-Dark-Gold pairs and leave Dark Gold + 1 die to guarantee Hot Dice!"""
+        from engine.models import WeatherModifiers
+        w = WeatherModifiers(name="律令·Ⅲ", max_select_count=4)
+        # 图1: [1(灰), 1(青), 4(暗金), 4(黑曜), 4(黑曜), 5(白)] -> pick (0, 1, 3, 4), leave (2=暗金, 5=白5) & REROLL
+        d1 = [
+            RolledDie(0, 1, (0.35, 0.45), dice_id=80893001),
+            RolledDie(1, 1, (0.41, 0.45), dice_id=80893003),
+            RolledDie(2, 4, (0.47, 0.45), dice_id=80893009),
+            RolledDie(3, 4, (0.53, 0.45), dice_id=80893010),
+            RolledDie(4, 4, (0.59, 0.45), dice_id=80893010),
+            RolledDie(5, 5, (0.65, 0.45), dice_id=80893031),
+        ]
+        s1 = BattleState(BattlePhase.PLAYER_SELECT, 4250, 3400, 0, active_dice=d1, core_badge=CoreBadgeArchetype.RESONANCE, weather=w)
+        dec1 = self.solver.decide(s1)
+        self.assertEqual(dec1.action, ActionType.REROLL)
+        self.assertEqual(dec1.select_indices, (0, 1, 3, 4))
+        self.assertNotIn(2, dec1.select_indices)  # Dark Gold preserved!
+
+        # 图3: [1(灰), 3(暗金), 3(黑曜), 3(青)], turn_score=325 -> pick (2, 3), leave (0=1, 1=暗金) & REROLL
+        d3 = [
+            RolledDie(0, 1, (0.41, 0.45), dice_id=80893001),
+            RolledDie(1, 3, (0.47, 0.45), dice_id=80893009),
+            RolledDie(2, 3, (0.53, 0.45), dice_id=80893010),
+            RolledDie(3, 3, (0.59, 0.45), dice_id=80893003),
+        ]
+        s3 = BattleState(BattlePhase.PLAYER_SELECT, 3640, 2757, 325, active_dice=d3, core_badge=CoreBadgeArchetype.RESONANCE, weather=w)
+        dec3 = self.solver.decide(s3)
+        self.assertEqual(dec3.action, ActionType.REROLL)
+        self.assertEqual(dec3.select_indices, (2, 3))
+        self.assertNotIn(1, dec3.select_indices)  # Dark Gold preserved!
+
 
 @unittest.skipUnless(FRAMES_DIR.exists(), "Local 1080p gameplay frames not available")
 class TestV2RealFrameVision(unittest.TestCase):

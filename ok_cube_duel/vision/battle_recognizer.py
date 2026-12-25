@@ -381,9 +381,10 @@ class BattleRecognizer:
                 matched_ids = self._icon_matcher.match_battle_3d_dice_pool(frame, centers, tuple(equipped_dice_pool))
             else:
                 matched_ids = self._icon_matcher.identify_board_dice_open_set(frame, centers)
-                dg_idx = self._detect_dark_gold_die_index(frame, centers)
-                if dg_idx is not None:
-                    matched_ids[dg_idx] = 80893009
+            # Always run direct Dark Gold visual detector (black body + bright gold cracks) so 暗金方块 is never missed!
+            dg_idx = self._detect_dark_gold_die_index(frame, centers)
+            if dg_idx is not None:
+                matched_ids[dg_idx] = 80893009
 
         dice: List[RolledDie] = [
             RolledDie(
@@ -516,6 +517,7 @@ class BattleRecognizer:
         equipped_dice_pool: Tuple[int, ...] = (),
         blazing_state: bool = False,
         benefit_marks: int = 0,
+        hot_dice_triggered: bool = False,
         turn_number: int = 1,
         elixir_pip: Optional[int] = None,
     ) -> BattleState:
@@ -528,6 +530,7 @@ class BattleRecognizer:
             equipped_dice_pool=equipped_dice_pool,
             blazing_state=blazing_state,
             benefit_marks=benefit_marks,
+            hot_dice_triggered=hot_dice_triggered,
             turn_number=turn_number,
             elixir_pip=elixir_pip,
         )

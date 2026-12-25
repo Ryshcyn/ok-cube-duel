@@ -171,6 +171,15 @@ class ScoringEngine:
         if res is None:
             return None
         total, labels = res
+        # 聚响徽记 L2/L3 exact bonuses:
+        # L2: >=2 pairs selected together -> +10% base score
+        # L3: all selected combos are pairs -> +50 flat bonus
+        if core_badge == CoreBadgeArchetype.RESONANCE and labels:
+            pair_count = sum(1 for lbl in labels if lbl.startswith("对子"))
+            if pair_count >= 2:
+                total = int(round(total * 1.10))
+            if pair_count == len(labels):
+                total += 50
         total = int(round(total * (1.0 + bmods["all_score_mult"]))) + bmods["per_die_bonus"] * n
         return (total, labels)
 

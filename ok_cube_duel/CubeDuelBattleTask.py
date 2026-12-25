@@ -82,6 +82,7 @@ class CubeDuelBattleTask(TriggerTask):
         self._session_dice_pool: tuple = ()
         self._turn_number: int = 1
         self._benefit_marks: int = 0
+        self._hot_dice_triggered: bool = False
         self._hud_inspected: bool = False
         self._tried_alt_badges: set = set()
 
@@ -149,7 +150,8 @@ class CubeDuelBattleTask(TriggerTask):
                 name = data.get("name", "")
                 if name in ARCHETYPE_BY_NAME:
                     self._detected_core_badge = ARCHETYPE_BY_NAME[name]
-                self._equipped_dice_pool = tuple(int(x) for x in data.get("dice_ids", []))
+                # Do NOT load stale dice_ids from previous sessions: players often change dice between fights,
+                # so rely on fresh 挑战详情 scan or open-set DiceNet board recognition instead.
                 self._detected_badge_ids = tuple(int(x) for x in data.get("badge_ids", []))
         except Exception:
             pass
@@ -325,6 +327,7 @@ class CubeDuelBattleTask(TriggerTask):
             equipped_dice_pool=active_pool,
             blazing_state=blazing,
             benefit_marks=self._benefit_marks,
+            hot_dice_triggered=self._hot_dice_triggered,
             turn_number=self._turn_number,
         )
 
@@ -361,6 +364,7 @@ class CubeDuelBattleTask(TriggerTask):
 
         if decision.action == ActionType.ROLL:
             self._no_combo_since = 0.0
+            self._hot_dice_triggered = False
             self.log_info(f"执行: 点击「投掷」(第{self._turn_number}回合)")
             self._actuator.click_roll(self)
             self._last_action_ts = time.monotonic()
@@ -380,6 +384,12 @@ class CubeDuelBattleTask(TriggerTask):
 
         if decision.action in (ActionType.REROLL, ActionType.SETTLE):
             self._no_combo_since = 0.0
+            board_desc = ", ".join(
+                f"{d.pip}({self._rules.dice[d.dice_id].name if d.dice_id in self._rules.dice else '未知'}"
+                f"{'*减益' if d.debuffed else ''})"
+                for d in state.active_dice
+            )
+            self.log_info(f"[场上识别] {board_desc} | 本回合分={state.turn_score} | 连击={self._hot_dice_triggered}")
             self._execute_select_and_act(state, decision)
             self._last_action_ts = time.monotonic()
             return True
@@ -454,7 +464,14 @@ class CubeDuelBattleTask(TriggerTask):
 
         # Self-healing: invalid combos either drop live_score to 0 (first roll) OR display
         # "当前未选中任何得分组合" while keeping previous banked turn_score (reroll).
-        if live_score == 0 or has_invalid_warning:
+        # Guard against green-text OCR misreading a valid score as 0 when target dice are already highlighted!
+        already_selected_valid = (
+            (not has_invalid_warning)
+            and (not click_indices)
+            and bool(target_set)
+            and all(state.active_dice[i].selected for i in target_set if i < len(state.active_dice))
+        )
+        if (live_score == 0 and not already_selected_valid) or has_invalid_warning:
             if not self._hud_core_badge_confirmed:
                 if self._recover_from_invalid_selection(state, decision):
                     return
@@ -471,11 +488,16 @@ class CubeDuelBattleTask(TriggerTask):
             self.log_info(f"执行结算: {decision.reason} (UI得分={live_score})")
             self._actuator.click_settle(self)
             self._turn_number += 1
+            self._hot_dice_triggered = False
             if state.core_badge == CoreBadgeArchetype.SLEEPLESS:
                 self._benefit_marks = min(6, self._benefit_marks + 1)
         else:
+            if len(target_set) == len(state.active_dice):
+                self._hot_dice_triggered = True
             self.log_info(f"执行重投: {decision.reason} (UI得分={live_score})")
             self._actuator.click_reroll(self)
+            # Wait briefly for reroll animation to begin so next tick does not double-click reroll
+            self.sleep(0.55)
 
     def _recover_from_invalid_selection(self, state, failed_decision) -> bool:
         """When UI rejects a combo (live_score == 0, e.g. 3-of-a-kind under 聚响徽记 / 共舞徽记),
