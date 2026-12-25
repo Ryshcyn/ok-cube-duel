@@ -50,9 +50,10 @@ class TestScoringEngine(unittest.TestCase):
         self.assertIsNone(self.scoring.score_exact_subset((4, 4, 4), CoreBadgeArchetype.RESONANCE))
 
     def test_dance_three_straight_and_disabled_triples(self):
+        # 共舞 L2+: 3-straight (2,3,4) = 200 * 1.20 = 240
         res_st = self.scoring.score_exact_subset((2, 3, 4), CoreBadgeArchetype.DANCE)
         self.assertIsNotNone(res_st)
-        self.assertEqual(res_st[0], 200)
+        self.assertEqual(res_st[0], 240)
         self.assertIsNone(self.scoring.score_exact_subset((3, 3, 3), CoreBadgeArchetype.DANCE))
 
     def test_deep_rock_single_bonus(self):

@@ -51,6 +51,9 @@ def parse_weather(name_text: str, desc_text: str = "") -> WeatherModifiers:
     odd_turn_penalty = False
     early_turns_penalty = False
     disable_badges = False
+    damage_cap_active = False
+    select_self_damage = False
+    avoid_pair_triple_damage = False
 
     # 1. 倾覆·Ⅰ: 每次选取方块的数量必须大于1
     if n in ("倾覆I", "倾覆1") or "必须大于1" in d or "仅1枚可以选取" in d:
@@ -113,6 +116,18 @@ def parse_weather(name_text: str, desc_text: str = "") -> WeatherModifiers:
     if n in ("倾覆IV", "倾覆4") or ("无视我方" in d and ("徽记" in d or "收藏品" in d)):
         disable_badges = True
 
+    # 16. 律令·Ⅶ: 对手单次受到的伤害有上限封顶
+    if n in ("律令VII", "律令7") or ("单次受到" in d and "只会受到" in d):
+        damage_cap_active = True
+
+    # 17. 焚燃·Ⅵ: 每次完成选取时自身受到伤害
+    if n in ("焚燃VI", "焚燃6") or ("每次完成选取" in d and "伤害" in d):
+        select_self_damage = True
+
+    # 18. 40406: 选取同点/三对/对子时自身受到伤害
+    if ("同点" in d and "对子" in d and "自身受到" in d and "伤害" in d):
+        avoid_pair_triple_damage = True
+
     # Extract concise display name if name_text was noisy
     display_name = raw_name
     if not display_name and d:
@@ -138,4 +153,7 @@ def parse_weather(name_text: str, desc_text: str = "") -> WeatherModifiers:
         odd_turn_penalty=odd_turn_penalty,
         early_turns_penalty=early_turns_penalty,
         disable_badges=disable_badges,
+        damage_cap_active=damage_cap_active,
+        select_self_damage=select_self_damage,
+        avoid_pair_triple_damage=avoid_pair_triple_damage,
     )

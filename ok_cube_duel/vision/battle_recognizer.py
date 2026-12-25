@@ -198,7 +198,7 @@ class BattleRecognizer:
         if h < 10 or w < 10:
             return False
         bright_ratio = float(np.mean(g > 140.0))
-        if bright_ratio < 0.18 or float(g.std()) < 48.0:
+        if bright_ratio < 0.11 or float(g.std()) < 42.0:
             return False
         gx = np.abs(np.diff(g, axis=1))
         mid_y = slice(int(h * 0.25), int(h * 0.75))
@@ -241,8 +241,8 @@ class BattleRecognizer:
 
         return tuple(b for b, _ in found_3)
 
-    def get_occupied_collectible_centers(self, frame: Optional[np.ndarray]) -> List[Tuple[float, float]]:
-        """Return exact click centers of bottom-left collectible hex slots (1, 2, or 3 slots)."""
+    def get_occupied_collectible_rois(self, frame: Optional[np.ndarray]) -> List[Rect]:
+        """Return exact ROIs of bottom-left collectible hex slots (1, 2, or 3 slots)."""
         if frame is None or frame.ndim != 3:
             return []
         has_3 = [self._has_hud_badge_hex(frame, r) for r in BattleRegions.PLAYER_BADGE_ROIS]
@@ -252,16 +252,21 @@ class BattleRecognizer:
             sc2 = [self._icon_matcher.match_collectible(frame, r, threshold=0.0)[1] for r in BattleRegions.PLAYER_BADGE_ROIS_2]
             sc3 = [self._icon_matcher.match_collectible(frame, r, threshold=0.0)[1] for r in BattleRegions.PLAYER_BADGE_ROIS]
             if (sum(sc2) / 2.0) > (sum(sc3) / 3.0) + 0.04:
-                return [(round((r[0] + r[2]) * 0.5, 4), round((r[1] + r[3]) * 0.5, 4)) for r in BattleRegions.PLAYER_BADGE_ROIS_2]
+                return list(BattleRegions.PLAYER_BADGE_ROIS_2)
         if has_3[0] and (has_3[1] or has_3[2]):
-            ordered = [BattleRegions.PLAYER_BADGE_ROIS[1], BattleRegions.PLAYER_BADGE_ROIS[0], BattleRegions.PLAYER_BADGE_ROIS[2]]
-            return [(round((r[0] + r[2]) * 0.5, 4), round((r[1] + r[3]) * 0.5, 4)) for r in ordered]
+            return [BattleRegions.PLAYER_BADGE_ROIS[1], BattleRegions.PLAYER_BADGE_ROIS[0], BattleRegions.PLAYER_BADGE_ROIS[2]]
         if all(has_2):
-            return [(round((r[0] + r[2]) * 0.5, 4), round((r[1] + r[3]) * 0.5, 4)) for r in BattleRegions.PLAYER_BADGE_ROIS_2]
+            return list(BattleRegions.PLAYER_BADGE_ROIS_2)
         if has_3[0]:
-            r = BattleRegions.PLAYER_BADGE_ROIS[0]
-            return [(round((r[0] + r[2]) * 0.5, 4), round((r[1] + r[3]) * 0.5, 4))]
+            return [BattleRegions.PLAYER_BADGE_ROIS[0]]
         return []
+
+    def get_occupied_collectible_centers(self, frame: Optional[np.ndarray]) -> List[Tuple[float, float]]:
+        """Return exact click centers of bottom-left collectible hex slots (1, 2, or 3 slots)."""
+        return [
+            (round((r[0] + r[2]) * 0.5, 4), round((r[1] + r[3]) * 0.5, 4))
+            for r in self.get_occupied_collectible_rois(frame)
+        ]
 
     def inspect_hud_by_clicking(self, task, actuator) -> Tuple[Optional[CoreBadgeArchetype], int, Tuple[int, ...]]:
         """Click bottom-left Core Badge & occupied Collectible icons to OCR exact names & level from right tooltip."""
@@ -290,12 +295,12 @@ class BattleRecognizer:
             if m_lv:
                 cb_level = max(1, min(3, int(m_lv.group(1))))
 
-        # 2. Click each occupied Collectible slot and OCR exact name.
-        # In-game clicking another icon while a tooltip is open may dismiss the old tooltip first;
-        # if OCR is empty or still shows the previous title, click the same slot once more to open it!
+        # 2. Click each occupied Collectible slot and OCR exact name, with per-slot icon_matcher fallback
+        # if OCR mangles rare characters (e.g. 萃能晶体)!
         badge_name_to_id = {b.name: bid for bid, b in self._icon_matcher.rules.badges.items()}
         prev_title = title_txt
-        for center in self.get_occupied_collectible_centers(frame):
+        for roi in self.get_occupied_collectible_rois(frame):
+            center = (round((roi[0] + roi[2]) * 0.5, 4), round((roi[1] + roi[3]) * 0.5, 4))
             b_title = ""
             for _attempt in range(2):
                 actuator.click_norm(task, center, after_sleep=0.28)
@@ -304,14 +309,26 @@ class BattleRecognizer:
                 b_title = _ocr_text(task, BattleRegions.HUD_TOOLTIP_TITLE_ROI).replace(" ", "")
                 if b_title and b_title != prev_title:
                     break
-            if not b_title or b_title == prev_title:
-                continue
-            prev_title = b_title
             matched_id = None
-            for bname, bid in badge_name_to_id.items():
-                if bname == b_title or bname in b_title or b_title in bname:
-                    matched_id = bid
-                    break
+            if b_title and b_title != prev_title:
+                prev_title = b_title
+                for bname, bid in badge_name_to_id.items():
+                    if bname == b_title or bname in b_title or b_title in bname:
+                        matched_id = bid
+                        break
+                if matched_id is None and len(b_title) >= 2:
+                    best_overlap = 0
+                    for bname, bid in badge_name_to_id.items():
+                        if abs(len(bname) - len(b_title)) <= 1:
+                            ov = len(set(bname) & set(b_title))
+                            if ov >= max(2, len(bname) - 1) and ov > best_overlap:
+                                best_overlap = ov
+                                matched_id = bid
+            if matched_id is None and self._icon_matcher.loaded:
+                # Per-slot visual fallback when OCR fails on rare characters
+                fb_id, fb_sc = self._icon_matcher.match_collectible(frame, roi, threshold=0.45)
+                if fb_id is not None:
+                    matched_id = fb_id
             if matched_id is not None and matched_id not in found_badges:
                 found_badges.append(matched_id)
 

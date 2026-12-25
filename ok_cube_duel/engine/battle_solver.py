@@ -108,14 +108,16 @@ class BattleSolver:
         player_hp: Optional[int] = None,
         weather: Optional[WeatherModifiers] = None,
         equipped_badge_ids: Tuple[int, ...] = (),
+        hot_dice_triggered: bool = False,
     ) -> Tuple[ActionType, float, str]:
         """Compare settling `projected_score` now vs rerolling `remaining_dice`."""
         w = weather or WeatherModifiers()
         eff_settle, hot_bonus, bust_keep = self._settle_effective_score(projected_score, equipped_badge_ids)
+        hot_kill_blocked = w.require_hot_dice_to_kill and (not hot_dice_triggered)
 
-        # 1. Lethal strike always settles immediately (unless 倾覆·Ⅱ requires Hot Dice first)
+        # 1. Lethal strike always settles immediately (unless 倾覆·Ⅱ requires Hot Dice first!)
         if (
-            not w.require_hot_dice_to_kill
+            not hot_kill_blocked
             and enemy_hp is not None
             and enemy_hp > 0
             and eff_settle >= enemy_hp
@@ -126,6 +128,27 @@ class BattleSolver:
                 float(eff_settle),
                 f"斩杀结算 ({eff_settle} >= 敌方HP {enemy_hp})",
             )
+
+        # 1b. 倾覆·Ⅱ (需连击斩杀): when enemy is already at/below lethal range (e.g. 1 HP) and Hot Dice
+        # has NOT been triggered this turn, settling deals 0 kill progress -> MUST keep rerolling for Hot Dice!
+        if hot_kill_blocked and enemy_hp is not None and enemy_hp > 0 and eff_settle >= enemy_hp:
+            if remaining_dice == 0:
+                return (
+                    ActionType.REROLL,
+                    float(eff_settle + 1200.0),
+                    f"倾覆·Ⅱ 触发全消连击解锁斩杀！(当前{projected_score}, 敌方HP {enemy_hp})",
+                )
+            # Strongly favor pushing toward 0 remaining dice (Hot Dice) instead of settling at 1 HP
+            push_ev = float(eff_settle + 420.0 - remaining_dice * 45.0)
+            return (
+                ActionType.REROLL,
+                push_ev,
+                f"倾覆·Ⅱ 未连击无法斩杀(敌方HP {enemy_hp})，继续重投冲全消连击 (剩{remaining_dice}骰)",
+            )
+
+        # 1c. 律令·Ⅶ (单次伤害封顶): stop risking bust once turn score is already huge
+        if w.damage_cap_active and eff_settle >= 1600 and remaining_dice >= 1 and projected_score >= w.min_settle_score:
+            return (ActionType.SETTLE, float(eff_settle), f"律令·Ⅶ 单次伤害封顶，高分稳健结算 ({eff_settle})")
 
         # 2. Hot Dice (all dice scored -> fresh roll!)
         if remaining_dice == 0:
@@ -149,6 +172,8 @@ class BattleSolver:
             risk_mult *= 0.72
         if w.reroll_halve_risk:
             risk_mult *= 0.75
+        if w.select_self_damage:
+            risk_mult *= 0.80
 
         if player_hp is not None and enemy_hp is not None and player_hp <= 450 and enemy_hp > player_hp + 400:
             risk_mult *= 1.15
@@ -262,9 +287,10 @@ class BattleSolver:
                 player_hp=state.player_hp,
                 weather=w,
                 equipped_badge_ids=state.equipped_badge_ids,
+                hot_dice_triggered=state.hot_dice_triggered,
             )
             is_lethal = (
-                not w.require_hot_dice_to_kill
+                (not (w.require_hot_dice_to_kill and not state.hot_dice_triggered))
                 and state.enemy_hp is not None
                 and state.enemy_hp > 0
                 and projected >= state.enemy_hp
@@ -322,6 +348,10 @@ class BattleSolver:
                 penalty += 260.0
             if w.avoid_even_select and picked_n % 2 == 0:
                 penalty += 380.0
+            if w.avoid_pair_triple_damage and any(
+                lbl.startswith(("对子", "三对", "3个", "4个", "5个", "6个")) for lbl in choice.combo_labels
+            ):
+                penalty += 180.0
             # Avoid picking enemy-debuffed (purple aura / 衡平·X penalized) dice when clean high-value combos exist
             if any(state.active_dice[i].debuffed or (state.active_dice[i].pip in w.penalized_pips) for i in choice.die_indices):
                 penalty += 90.0

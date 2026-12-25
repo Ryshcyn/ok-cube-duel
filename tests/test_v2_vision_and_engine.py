@@ -145,7 +145,8 @@ class TestV2EngineUpgrades(unittest.TestCase):
         # 灵药徽记: 青金·一(80893005) on elixir_pip=4 gives 4*20=80 bonus
         dice_e = [RolledDie(index=0, pip=4, center=(0.45, 0.45), dice_id=80893005)]
         c_e = self.scoring.enumerate_choices(dice_e, core_badge=CoreBadgeArchetype.ELIXIR, elixir_pip=4)
-        self.assertEqual(c_e[0].gain_score, 80)
+        # 灵药点 direct damage equivalent (85) + 青金方块 bonus (80) = 165
+        self.assertEqual(c_e[0].gain_score, 165)
 
     def test_anti_single_1_spam_prefers_pair4_under_resonance(self):
         # Under 聚响徽记, [1, 2, 3, 4, 4, 6] MUST take 对子4 (+200) instead of bare 单1 (+100)!
@@ -234,6 +235,29 @@ class TestV2EngineUpgrades(unittest.TestCase):
         # If picking only 1 die (single 1), must pick index 1 (黑曜) and preserve index 0 (暗绿) in reroll pool!
         if len(dec.select_indices) == 1:
             self.assertEqual(dec.select_indices, (1,))
+
+    def test_qingfu_2_pushes_hot_dice_at_1hp_and_elixir_laurel_full_clear(self):
+        """Reproduces 倾覆·Ⅱ 1 HP non-hot-dice settle bug & 灵药+桂冠 6-die full clear!"""
+        from engine.weather_parser import parse_weather
+        w = parse_weather("倾覆·Ⅱ")
+        dice = [RolledDie(i, p, (0.35 + i * 0.06, 0.45)) for i, p in enumerate([1, 2, 3, 1, 1, 5])]
+        s_before = BattleState(BattlePhase.PLAYER_SELECT, 2000, 1, 50, active_dice=dice, core_badge=CoreBadgeArchetype.DANCE, weather=w, hot_dice_triggered=False)
+        self.assertEqual(self.solver.decide(s_before).action, ActionType.REROLL)
+        s_after = BattleState(BattlePhase.PLAYER_SELECT, 2000, 1, 1500, active_dice=dice, core_badge=CoreBadgeArchetype.DANCE, weather=w, hot_dice_triggered=True)
+        self.assertEqual(self.solver.decide(s_after).action, ActionType.SETTLE)
+
+        d_elix = [
+            RolledDie(0, 2, (0.35, 0.45), dice_id=80893010),
+            RolledDie(1, 2, (0.41, 0.45), dice_id=80893010),
+            RolledDie(2, 2, (0.47, 0.45), dice_id=80893038),
+            RolledDie(3, 2, (0.53, 0.45), dice_id=80893038),
+            RolledDie(4, 3, (0.59, 0.45), dice_id=80893002),
+            RolledDie(5, 3, (0.65, 0.45), dice_id=80893001),
+        ]
+        s_elix = BattleState(BattlePhase.PLAYER_SELECT, 3000, 3000, 0, active_dice=d_elix, core_badge=CoreBadgeArchetype.ELIXIR, elixir_pip=3)
+        dec_elix = self.solver.decide(s_elix)
+        self.assertEqual(dec_elix.action, ActionType.REROLL)
+        self.assertEqual(len(dec_elix.select_indices), 6)
 
 
 @unittest.skipUnless(FRAMES_DIR.exists(), "Local 1080p gameplay frames not available")

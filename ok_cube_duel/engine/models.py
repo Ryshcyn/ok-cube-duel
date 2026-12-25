@@ -150,6 +150,9 @@ class WeatherModifiers:
     odd_turn_penalty: bool = False
     early_turns_penalty: bool = False
     disable_badges: bool = False
+    damage_cap_active: bool = False
+    select_self_damage: bool = False
+    avoid_pair_triple_damage: bool = False
 
 
 @dataclass

@@ -119,7 +119,8 @@ class ScoringEngine:
             if core_badge == CoreBadgeArchetype.DANCE:
                 for straight, pts in DANCE_STRAIGHT_SCORES.items():
                     if all(c[p] >= 1 for p in straight):
-                        adj = int(round(pts * (1.0 + bmods["straight_mult"])))
+                        # 共舞 L2+: 顺子基础分提高 20%
+                        adj = int(round(pts * (1.20 + bmods["straight_mult"])))
                         _try(straight, adj, f"顺子{straight[0]}-{straight[-1]}")
             else:
                 for straight, default_pts in (((1, 2, 3, 4, 5), 500), ((2, 3, 4, 5, 6), 750)):
@@ -162,7 +163,8 @@ class ScoringEngine:
                     and elixir_pip is not None
                     and pip == elixir_pip
                 ):
-                    _try((pip,), 0, f"灵药{pip}")
+                    # 灵药徽记: 灵药点数可单选，每颗对敌造成 75~100 直接伤害（计 85 等效价值以驱动选骰与全消连击）
+                    _try((pip,), 85, f"灵药{pip}")
 
             memo[key] = best
             return best
@@ -180,6 +182,9 @@ class ScoringEngine:
                 total = int(round(total * 1.10))
             if pair_count == len(labels):
                 total += 50
+        # 共舞 L3: 同时选取 >=5 颗方块时额外造成 20% 分数伤害
+        if core_badge == CoreBadgeArchetype.DANCE and n >= 5:
+            total = int(round(total * 1.20))
         total = int(round(total * (1.0 + bmods["all_score_mult"]))) + bmods["per_die_bonus"] * n
         return (total, labels)
 

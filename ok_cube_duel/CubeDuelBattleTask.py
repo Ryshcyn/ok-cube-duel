@@ -180,6 +180,12 @@ class CubeDuelBattleTask(TriggerTask):
             flags.append("重投减半保守")
         if w.disable_badges:
             flags.append("禁用我方残象徽记与收藏品")
+        if w.damage_cap_active:
+            flags.append("单次伤害封顶")
+        if w.select_self_damage:
+            flags.append("每次选取自伤")
+        if w.avoid_pair_triple_damage:
+            flags.append("避开同点/对子自伤")
         if w.require_hot_dice_to_kill:
             flags.append("需连击斩杀")
         desc = "、".join(flags) if flags else "无特殊选骰限制"
@@ -355,6 +361,17 @@ class CubeDuelBattleTask(TriggerTask):
             turn_number=self._turn_number,
         )
 
+        # Auto-infer Elixir pip from 桂冠方块 (80893002) when present before Hot Dice!
+        if (
+            core_badge == CoreBadgeArchetype.ELIXIR
+            and not self._hot_dice_triggered
+            and state.phase == BattlePhase.PLAYER_SELECT
+        ):
+            for d in state.active_dice:
+                if d.dice_id == 80893002 and d.pip in (2, 3, 4, 6):
+                    state.elixir_pip = d.pip
+                    break
+
         # Auto-build session 6-dice pool from the first full 6-dice roll so subsequent rerolls use 1-to-1 matching!
         if (
             not self._session_dice_pool
@@ -408,12 +425,17 @@ class CubeDuelBattleTask(TriggerTask):
 
         if decision.action in (ActionType.REROLL, ActionType.SETTLE):
             self._no_combo_since = 0.0
-            board_desc = ", ".join(
-                f"{d.pip}({self._rules.dice[d.dice_id].name if d.dice_id in self._rules.dice else '未知'}"
-                f"{'*减益' if d.debuffed else ''})"
-                for d in state.active_dice
+            def _fmt_die(d):
+                nm = self._rules.dice[d.dice_id].name if d.dice_id in self._rules.dice else "未知"
+                return f"{d.pip}({nm}{'*减益' if d.debuffed else ''})"
+            sel_set = set(decision.select_indices)
+            all_desc = ", ".join(_fmt_die(d) for d in state.active_dice)
+            sel_desc = ", ".join(_fmt_die(d) for d in state.active_dice if d.index in sel_set)
+            rem_desc = ", ".join(_fmt_die(d) for d in state.active_dice if d.index not in sel_set) or "无(全消)"
+            elixir_tag = f" | 灵药点={state.elixir_pip}" if state.elixir_pip is not None else ""
+            self.log_info(
+                f"[场上骰子] 全部=[{all_desc}] | 选中=[{sel_desc}] | 留骰=[{rem_desc}] | 本回合分={state.turn_score} | 连击={self._hot_dice_triggered}{elixir_tag}"
             )
-            self.log_info(f"[场上识别] {board_desc} | 本回合分={state.turn_score} | 连击={self._hot_dice_triggered}")
             self._execute_select_and_act(state, decision)
             self._last_action_ts = time.monotonic()
             return True
@@ -495,9 +517,11 @@ class CubeDuelBattleTask(TriggerTask):
             and live_score == state.turn_score
         )
         action = decision.action
+        hot_kill_blocked = self._weather.require_hot_dice_to_kill and (not self._hot_dice_triggered)
         if (
             (not has_invalid_warning)
             and (not score_unchanged_after_new_pick)
+            and (not hot_kill_blocked)
             and live_score is not None
             and state.enemy_hp is not None
             and live_score >= state.enemy_hp
