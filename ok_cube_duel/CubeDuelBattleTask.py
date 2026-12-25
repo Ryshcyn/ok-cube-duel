@@ -1,0 +1,534 @@
+"""OK-WW TriggerTask: Automatic combat takeover for FateDice (方块对决·命运博弈)."""
+from collections import Counter
+import json
+import time
+from pathlib import Path
+
+from ok import TriggerTask
+
+try:
+    from .engine.battle_solver import BattleSolver
+    from .engine.models import (
+        ARCHETYPE_BY_NAME,
+        ActionType,
+        BattlePhase,
+        CoreBadgeArchetype,
+        WeatherModifiers,
+    )
+    from .engine.rules_loader import RulesRepository
+    from .engine.scoring import ScoringEngine
+    from .vision.actuator import UiActuator
+    from .vision.battle_recognizer import BattleRecognizer, _ocr_text, _parse_int
+    from .vision.regions import BattleRegions
+    from .plugin_updater import install_updater_ui
+except ImportError:
+    from engine.battle_solver import BattleSolver
+    from engine.models import (
+        ARCHETYPE_BY_NAME,
+        ActionType,
+        BattlePhase,
+        CoreBadgeArchetype,
+        WeatherModifiers,
+    )
+    from engine.rules_loader import RulesRepository
+    from engine.scoring import ScoringEngine
+    from vision.actuator import UiActuator
+    from vision.battle_recognizer import BattleRecognizer, _ocr_text, _parse_int
+    from vision.regions import BattleRegions
+    from plugin_updater import install_updater_ui
+
+
+install_updater_ui()
+
+
+RISK_MAP = {
+    "保守": "conservative",
+    "均衡": "balanced",
+    "激进": "aggressive",
+}
+
+
+class CubeDuelBattleTask(TriggerTask):
+    """Watches for FateDice combat and plays every player turn automatically until settlement."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.name = "自动对局"
+        self.description = "进入方块对决战斗后自动接管投掷、选骰、重投/结算与弹窗，不干扰选关与选人。"
+        self.default_config.update({
+            "策略风格": "均衡",
+            "自动2倍速": True,
+            "结算自动继续": True,
+            "超时保存现场": True,
+        })
+        self.config_type["策略风格"] = {"type": "drop_down", "options": ["保守", "均衡", "激进"]}
+        self.trigger_interval = 0.5
+
+        self._rules = RulesRepository()
+        self._scoring = ScoringEngine(self._rules)
+        self._recognizer = BattleRecognizer()
+        self._actuator = UiActuator(plugin_id="ok_cube_duel", debug_dump=True)
+        self._in_battle = False
+        self._out_of_battle_since = 0.0
+        self._last_action_ts = 0.0
+        self._no_combo_since = 0.0
+        self._weather: WeatherModifiers = WeatherModifiers()
+        self._weather_inspected: bool = False
+        self._detected_core_badge: CoreBadgeArchetype = CoreBadgeArchetype.FATE
+        self._hud_core_badge_confirmed: bool = False
+        self._detected_badge_ids: tuple = ()
+        self._equipped_dice_pool: tuple = ()
+        self._pending_challenge_pool: tuple = ()
+        self._session_dice_pool: tuple = ()
+        self._turn_number: int = 1
+        self._benefit_marks: int = 0
+        self._hud_inspected: bool = False
+        self._tried_alt_badges: set = set()
+
+    def enable(self):
+        """Reset transient state on re-enable so mid-battle toggle immediately resumes & inspects HUD/weather."""
+        super().enable()
+        self._in_battle = False
+        self._out_of_battle_since = 0.0
+        self._no_combo_since = 0.0
+        self._weather = WeatherModifiers()
+        self._weather_inspected = False
+        self._hud_inspected = False
+        self._hud_core_badge_confirmed = False
+        self._session_dice_pool = ()
+        self._turn_number = 1
+        self._benefit_marks = 0
+        self._tried_alt_badges.clear()
+        self._load_last_loadout()
+        self._actuator.reset_watchdog()
+
+    def _try_passive_challenge_scan(self) -> None:
+        """When sitting on 挑战详情 (开始挑战 visible), passively read & cache the player's 6 dice."""
+        frame = getattr(self, "frame", None)
+        if frame is None:
+            return
+        start_txt = _ocr_text(self, BattleRegions.CHALLENGE_START_BTN)
+        if "开始挑战" not in start_txt:
+            return
+        pool = self._recognizer._icon_matcher.scan_challenge_detail_dice(
+            frame, BattleRegions.CHALLENGE_PLAYER_DICE_XS, BattleRegions.CHALLENGE_PLAYER_DICE_Y
+        )
+        if len(pool) != 6:
+            self._pending_challenge_pool = ()
+            return
+        # 2-frame debounce: require 2 identical consecutive frames so fade-in animations never corrupt the pool!
+        if pool != self._pending_challenge_pool:
+            self._pending_challenge_pool = pool
+            return
+        if pool != self._equipped_dice_pool:
+            self._equipped_dice_pool = pool
+            counts = Counter(pool)
+            desc = "、".join(
+                f"{self._rules.dice[did].name}×{cnt}" for did, cnt in counts.items() if did in self._rules.dice
+            )
+            self.log_info(f"[挑战详情直认6骰] {desc}")
+            try:
+                state_dir = Path("logs") / "ok_cube_duel"
+                state_dir.mkdir(parents=True, exist_ok=True)
+                p = state_dir / "last_core_badge.json"
+                data = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+                data["dice_ids"] = list(pool)
+                p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+
+    def _load_last_loadout(self) -> None:
+        """Load last equipped Core Badge, Collectibles, and 6-dice pool saved by CubeDuelLoadoutTask."""
+        self._detected_core_badge = CoreBadgeArchetype.FATE
+        self._detected_badge_ids = ()
+        self._equipped_dice_pool = ()
+        try:
+            p = Path("logs") / "ok_cube_duel" / "last_core_badge.json"
+            if p.exists():
+                data = json.loads(p.read_text(encoding="utf-8"))
+                name = data.get("name", "")
+                if name in ARCHETYPE_BY_NAME:
+                    self._detected_core_badge = ARCHETYPE_BY_NAME[name]
+                self._equipped_dice_pool = tuple(int(x) for x in data.get("dice_ids", []))
+                self._detected_badge_ids = tuple(int(x) for x in data.get("badge_ids", []))
+        except Exception:
+            pass
+
+    def _log_weather(self, source: str) -> None:
+        w = self._weather
+        flags = []
+        if w.min_select_count > 1:
+            flags.append(f"最少选{w.min_select_count}颗")
+        if w.max_select_count < 10:
+            flags.append(f"最多选{w.max_select_count}颗")
+        if w.min_settle_score > 0:
+            flags.append(f"最低结算分{w.min_settle_score}")
+        if w.single_die_extra_pips:
+            flags.append(f"剩1骰额外合法点{w.single_die_extra_pips}")
+        if w.avoid_select_one:
+            flags.append("避开单选1颗")
+        if w.avoid_even_select:
+            flags.append("避开选偶数颗")
+        if w.high_bust_penalty:
+            flags.append("空掷高伤保守")
+        if w.reroll_halve_risk:
+            flags.append("重投减半保守")
+        if w.require_hot_dice_to_kill:
+            flags.append("需连击斩杀")
+        desc = "、".join(flags) if flags else "无特殊选骰限制"
+        label = w.name or "已识别"
+        self.log_info(f"[{source}] 特殊效果: {label} ({desc})")
+        self.info_set("特殊效果", f"{label} ({desc})")
+
+    def _get_solver(self) -> BattleSolver:
+        risk = RISK_MAP.get(self.config.get("策略风格", "均衡"), "balanced")
+        return BattleSolver(self._scoring, risk_profile=risk)
+
+    def _get_core_badge(self) -> CoreBadgeArchetype:
+        return self._detected_core_badge
+
+    def _auto_continue_result(self) -> bool:
+        return bool(self.config.get("结算自动继续", self.config.get("结算自动点确定", True)))
+
+    def run(self):
+        self._actuator.debug_dump = bool(self.config.get("超时保存现场", self.config.get("调试保存现场", True)))
+        phase = self._recognizer.detect_phase(self)
+
+        if phase == BattlePhase.OUT_OF_BATTLE:
+            if not self._in_battle:
+                # Passively scan player's 6 crisp 2D dice on 挑战详情 (zero clicks!) and persist for battle
+                self._try_passive_challenge_scan()
+                return False
+            if self._in_battle:
+                now = time.monotonic()
+                if self._out_of_battle_since <= 0.0:
+                    self._out_of_battle_since = now
+                if now - self._out_of_battle_since < 3.5:
+                    # Debounce brief cut-in / camera-pan frames where 2.0X hides for <3.5s
+                    return True
+                self.log_info("已离开方块对决战斗，交还控制权给玩家")
+                self._in_battle = False
+                self._out_of_battle_since = 0.0
+                self._weather = WeatherModifiers()
+                self._weather_inspected = False
+                self._hud_inspected = False
+                self._hud_core_badge_confirmed = False
+                self._session_dice_pool = ()
+                self._turn_number = 1
+                self._benefit_marks = 0
+                self._tried_alt_badges.clear()
+                self._actuator.reset_watchdog()
+            return False
+
+        self._out_of_battle_since = 0.0
+
+        if not self._in_battle:
+            self._in_battle = True
+            self._hud_inspected = False
+            self._hud_core_badge_confirmed = False
+            self._session_dice_pool = ()
+            self._turn_number = 1
+            self._benefit_marks = 0
+            self._tried_alt_badges.clear()
+            self._load_last_loadout()
+            self._actuator.reset_watchdog()
+            self.log_info(
+                f"检测到进入方块对决战斗 (phase={phase.value}, 初始徽记={self._get_core_badge().value})，开始自动托管"
+            )
+
+        # Handle battle-start special effect popup ("点击任意空白处继续") -> read weather first!
+        if phase == BattlePhase.POPUP_CLICK_CONTINUE:
+            self._weather = self._recognizer.read_weather_from_screen(self, wide_panel=False)
+            self._weather_inspected = True
+            self._log_weather("开局弹窗")
+            self.log_info("自动点击空白处继续")
+            self._actuator.click_popup_continue(self)
+            self._actuator.reset_watchdog()
+            return True
+
+        # Handle tutorial modal ("玩法说明" / "基本操作" -> close X)
+        if phase == BattlePhase.POPUP_TUTORIAL:
+            self.log_info("检测到教学弹窗，自动点击右上角关闭")
+            self._actuator.click_tutorial_close(self)
+            self._actuator.reset_watchdog()
+            return True
+
+        # Handle Victory Step 1 (数据回顾 -> 下一步)
+        if phase == BattlePhase.VICTORY_NEXT:
+            self.log_info("检测到结算数据回顾，自动点击「下一步」")
+            if self._auto_continue_result():
+                self._actuator.click_victory_next(self)
+            self._actuator.reset_watchdog()
+            return True
+
+        # Handle Victory / Defeat settlement
+        if phase in (BattlePhase.VICTORY, BattlePhase.DEFEAT):
+            self.log_info(f"检测到对局结算: {phase.value}")
+            if self._auto_continue_result():
+                self._actuator.click_result_confirm(self)
+                self.log_info("已自动点击结算「确定」")
+            self._in_battle = False
+            self._no_combo_since = 0.0
+            self._weather = WeatherModifiers()
+            self._weather_inspected = False
+            self._actuator.reset_watchdog()
+            return True
+
+        # Wait states (enemy turn / roll animation)
+        if phase in (BattlePhase.ENEMY_TURN, BattlePhase.ANIMATION_WAIT, BattlePhase.LOADING_VS):
+            self.info_set("当前状态", phase.value)
+            return True
+
+        # Mid-battle join: if we haven't inspected weather yet and top-left 「特殊效果」 icon is visible,
+        # click it once to read the stage effect, then close the panel!
+        if not self._weather_inspected and self._recognizer.has_top_left_weather_icon(self):
+            self.log_info("中途接管检测到左上角「特殊效果」，自动点击查看当前场地规则")
+            self._actuator.click_weather_icon(self)
+            self.sleep(0.35)
+            self._weather = self._recognizer.read_weather_from_screen(self, wide_panel=True)
+            self._weather_inspected = True
+            self._log_weather("中途查看")
+            # Dismiss the opened special-effect overlay by clicking blank area
+            self._actuator.click_popup_continue(self)
+            self._actuator.reset_watchdog()
+            return True
+
+        # Frame-1 HUD visual recognition of Core Badge (7/7) & Collectibles (47/47)
+        if not self._hud_inspected and getattr(self, "frame", None) is not None:
+            hud_cb = self._recognizer.detect_hud_core_badge(self.frame)
+            if hud_cb is not None:
+                self._detected_core_badge = hud_cb
+                self._hud_core_badge_confirmed = True
+            hud_badges = self._recognizer.detect_hud_collectibles(self.frame)
+            if hud_badges:
+                self._detected_badge_ids = hud_badges
+            self._hud_inspected = True
+            b_names = [self._rules.badges[i].name for i in self._detected_badge_ids if i in self._rules.badges]
+            self.log_info(
+                f"[HUD直认] 核心徽记={self._get_core_badge().value} | 收藏品={b_names or '无'}"
+            )
+            self.info_set("识别核心徽记", self._get_core_badge().value)
+
+        # Active player states: PLAYER_ROLL or PLAYER_SELECT
+        core_badge = self._get_core_badge()
+        active_pool = self._session_dice_pool or self._equipped_dice_pool
+        blazing = (
+            self._recognizer.detect_hud_blazing_state(getattr(self, "frame", None))
+            if core_badge == CoreBadgeArchetype.FLAME
+            else False
+        )
+        state = self._recognizer.read_battle_state(
+            self,
+            core_badge=core_badge,
+            weather=self._weather,
+            equipped_badge_ids=self._detected_badge_ids,
+            equipped_dice_pool=active_pool,
+            blazing_state=blazing,
+            benefit_marks=self._benefit_marks,
+            turn_number=self._turn_number,
+        )
+
+        # Auto-build session 6-dice pool from the first full 6-dice roll so subsequent rerolls use 1-to-1 matching!
+        if (
+            not self._session_dice_pool
+            and len(state.active_dice) == 6
+            and all(d.dice_id is not None for d in state.active_dice)
+        ):
+            self._session_dice_pool = tuple(d.dice_id for d in state.active_dice)
+            counts = Counter(self._session_dice_pool)
+            pool_desc = "、".join(
+                f"{self._rules.dice[did].name}×{cnt}" for did, cnt in counts.items() if did in self._rules.dice
+            )
+            self.log_info(f"[场上6骰自动建池] {pool_desc}")
+
+        # Auto 2.0X speed toggle
+        if self.config.get("自动2倍速", True) and state.is_speed_2x is False:
+            self._actuator.ensure_speed_2x(self, state.is_speed_2x)
+            return True
+
+        # Watchdog check
+        state_key = f"{state.phase.value}:{state.turn_score}:{[d.pip for d in state.active_dice]}"
+        timeout = float(self.config.get("防卡死超时秒", 20))
+        if self._actuator.check_watchdog(state_key, timeout_sec=timeout):
+            self.log_error(f"方块对决状态停滞超过 {timeout:.0f}s ({state_key})，保存现场并跳过本帧")
+            self._actuator.dump_diagnostic(self, reason="watchdog_timeout", extra={"state_key": state_key})
+            self._actuator.reset_watchdog()
+            return False
+
+        solver = self._get_solver()
+        decision = solver.decide(state)
+        self.info_set("当前决策", decision.reason)
+
+        if decision.action == ActionType.ROLL:
+            self._no_combo_since = 0.0
+            self.log_info(f"执行: 点击「投掷」(第{self._turn_number}回合)")
+            self._actuator.click_roll(self)
+            self._last_action_ts = time.monotonic()
+            return True
+
+        if decision.action == ActionType.WAIT:
+            if state.phase == BattlePhase.PLAYER_SELECT and state.active_dice:
+                now = time.monotonic()
+                if self._no_combo_since <= 0.0:
+                    self._no_combo_since = now
+                elif now - self._no_combo_since >= 3.5:
+                    # Game did not bust after 3.5s -> likely an unconfigured Core Badge or special die rule
+                    if self._try_fallback_recovery(state, solver):
+                        self._no_combo_since = 0.0
+                        return True
+            return True
+
+        if decision.action in (ActionType.REROLL, ActionType.SETTLE):
+            self._no_combo_since = 0.0
+            self._execute_select_and_act(state, decision)
+            self._last_action_ts = time.monotonic()
+            return True
+
+        return False
+
+    def _try_fallback_recovery(self, state, solver: BattleSolver) -> bool:
+        """Fallback when static rules find no combo yet the game remains in PLAYER_SELECT (>3.5s)."""
+        # 1. Try relaxed Core Badge rules (Resonance pairs / Dance 3-straights)
+        for alt_badge in (CoreBadgeArchetype.RESONANCE, CoreBadgeArchetype.DANCE):
+            if alt_badge == state.core_badge:
+                continue
+            alt_state = type(state)(
+                phase=state.phase,
+                player_hp=state.player_hp,
+                enemy_hp=state.enemy_hp,
+                turn_score=state.turn_score,
+                kept_dice_count=state.kept_dice_count,
+                active_dice=state.active_dice,
+                core_badge=alt_badge,
+                is_speed_2x=state.is_speed_2x,
+            )
+            alt_dec = solver.decide(alt_state)
+            if alt_dec.action in (ActionType.REROLL, ActionType.SETTLE):
+                self.log_info(f"触发兜底规则({alt_badge.value})恢复操作: {alt_dec.reason}")
+                self._execute_select_and_act(alt_state, alt_dec)
+                return True
+
+        # 2. Live UI probe: if any die is already selected and turn_score > 0, settle safely
+        base_score = _parse_int(_ocr_text(self, BattleRegions.TURN_SCORE_VALUE)) or state.turn_score
+        if base_score > 0 and any(d.selected for d in state.active_dice):
+            self.log_info(f"兜底恢复: 场上已有选中方块且得分 {base_score}，直接结算")
+            self._actuator.click_settle(self)
+            return True
+
+        # 3. Probe-click unselected dice to detect special-die / elixir-pip scoring
+        for d in state.active_dice:
+            if d.selected:
+                continue
+            self._actuator.click_norm(self, d.center, after_sleep=0.25)
+            new_score = _parse_int(_ocr_text(self, BattleRegions.TURN_SCORE_VALUE))
+            if new_score is not None and new_score > base_score:
+                self.log_info(f"兜底试探命中特殊计分方块(点数{d.pip}, 得分 {base_score}->{new_score})，执行结算")
+                self._actuator.click_settle(self)
+                return True
+        return False
+
+    def _execute_select_and_act(self, state, decision) -> None:
+        """Click only the delta dice needed to match `decision.select_indices`, then verify & act."""
+        target_set = set(decision.select_indices)
+        current_selected = {d.index for d in state.active_dice if d.selected}
+
+        # Toggle off wrongly selected dice first, then toggle on missing target dice
+        to_unselect = sorted(current_selected - target_set)
+        to_select = sorted(target_set - current_selected)
+        click_indices = to_unselect + to_select
+
+        if click_indices:
+            centers = [state.active_dice[i].center for i in click_indices if i < len(state.active_dice)]
+            self._actuator.select_dice(self, centers, click_delay=0.18)
+            self.sleep(0.25)
+            self._actuator.refresh_frame(self)
+
+        # Closed-loop check: re-read live turn_score AND invalid-combo warning ("当前未选中任何得分组合")
+        live_score = _parse_int(_ocr_text(self, BattleRegions.TURN_SCORE_VALUE))
+        no_combo_hint = _ocr_text(self, BattleRegions.NO_COMBO_HINT)
+        has_invalid_warning = ("未选中任何得分组合" in no_combo_hint) or ("未选中" in no_combo_hint)
+        action = decision.action
+        if (not has_invalid_warning) and live_score is not None and state.enemy_hp is not None and live_score >= state.enemy_hp:
+            action = ActionType.SETTLE
+            self.log_info(f"实测本回合得分 {live_score} >= 敌方HP {state.enemy_hp}，触发斩杀结算")
+
+        # Self-healing: invalid combos either drop live_score to 0 (first roll) OR display
+        # "当前未选中任何得分组合" while keeping previous banked turn_score (reroll).
+        if live_score == 0 or has_invalid_warning:
+            if not self._hud_core_badge_confirmed:
+                if self._recover_from_invalid_selection(state, decision):
+                    return
+            elif has_invalid_warning and click_indices:
+                # HUD already confirmed the true Core Badge; do NOT switch badges — unclick wrongly toggled dice
+                self.log_info(f"检测到「当前未选中任何得分组合」(徽记已锁定为 {state.core_badge.value})，等待下一帧重新识别")
+                return
+            self.log_info(
+                f"选骰无效 (live={live_score}, hint={no_combo_hint or '无'})，跳过本次操作等待下一帧重试"
+            )
+            return
+
+        if action == ActionType.SETTLE:
+            self.log_info(f"执行结算: {decision.reason} (UI得分={live_score})")
+            self._actuator.click_settle(self)
+            self._turn_number += 1
+            if state.core_badge == CoreBadgeArchetype.SLEEPLESS:
+                self._benefit_marks = min(6, self._benefit_marks + 1)
+        else:
+            self.log_info(f"执行重投: {decision.reason} (UI得分={live_score})")
+            self._actuator.click_reroll(self)
+
+    def _recover_from_invalid_selection(self, state, failed_decision) -> bool:
+        """When UI rejects a combo (live_score == 0, e.g. 3-of-a-kind under 聚响徽记 / 共舞徽记),
+        automatically switch Core Badge archetype, adjust selection delta, and verify live score!"""
+        solver = self._get_solver()
+        cur_selected = set(failed_decision.select_indices)
+
+        for alt_badge in (CoreBadgeArchetype.RESONANCE, CoreBadgeArchetype.DANCE, CoreBadgeArchetype.FATE):
+            if alt_badge == state.core_badge or alt_badge in self._tried_alt_badges:
+                continue
+            alt_state = type(state)(
+                phase=state.phase,
+                player_hp=state.player_hp,
+                enemy_hp=state.enemy_hp,
+                turn_score=state.turn_score,
+                kept_dice_count=state.kept_dice_count,
+                active_dice=state.active_dice,
+                core_badge=alt_badge,
+                is_speed_2x=state.is_speed_2x,
+                weather=state.weather,
+            )
+            alt_dec = solver.decide(alt_state)
+            if alt_dec.action not in (ActionType.REROLL, ActionType.SETTLE):
+                continue
+            if set(alt_dec.select_indices) == cur_selected:
+                continue
+
+            self._tried_alt_badges.add(alt_badge)
+            target_set = set(alt_dec.select_indices)
+            delta = sorted(cur_selected - target_set) + sorted(target_set - cur_selected)
+            if delta:
+                centers = [state.active_dice[i].center for i in delta if i < len(state.active_dice)]
+                self._actuator.select_dice(self, centers, click_delay=0.18)
+                self.sleep(0.25)
+                self._actuator.refresh_frame(self)
+
+            new_score = _parse_int(_ocr_text(self, BattleRegions.TURN_SCORE_VALUE))
+            new_hint = _ocr_text(self, BattleRegions.NO_COMBO_HINT)
+            if new_score is not None and new_score > 0 and "未选中" not in new_hint:
+                self._detected_core_badge = alt_badge
+                self._tried_alt_badges.clear()
+                self.log_info(
+                    f"自动纠偏成功！当前实际核心徽记匹配 [{alt_badge.value}]，新得分={new_score}，执行: {alt_dec.reason}"
+                )
+                self.info_set("识别核心徽记", alt_badge.value)
+                action = alt_dec.action
+                if state.enemy_hp is not None and new_score >= state.enemy_hp:
+                    action = ActionType.SETTLE
+                if action == ActionType.SETTLE:
+                    self._actuator.click_settle(self)
+                else:
+                    self._actuator.click_reroll(self)
+                return True
+            cur_selected = target_set
+
+        return False
