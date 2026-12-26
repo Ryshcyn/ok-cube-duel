@@ -80,10 +80,11 @@ class ScoringEngine:
         n = len(sorted_pips)
         elixir_max = 4 if core_badge_level >= 3 else 3
         elixir_dmg = 100 if core_badge_level >= 2 else 75
+        elixir_rem_triggers = max(0, elixir_max - tr.elixir_triggers_used)
         elixir_active = (
             core_badge == CoreBadgeArchetype.ELIXIR
             and elixir_pip is not None
-            and tr.elixir_triggers_used < elixir_max
+            and elixir_rem_triggers > 0
         )
         sleepless_two_active = (
             core_badge == CoreBadgeArchetype.SLEEPLESS
@@ -173,32 +174,38 @@ class ScoringEngine:
         counts = Counter(sorted_pips)
         memo: Dict[Tuple[int, ...], Optional[Tuple[int, Tuple[str, ...]]]] = {}
 
-        def _count_key(c: Counter) -> Tuple[int, ...]:
-            return tuple(c[p] for p in range(1, 7))
+        def _count_key(c: Counter, rem_elix: int) -> Tuple[int, ...]:
+            return tuple(c[p] for p in range(1, 7)) + (rem_elix,)
 
-        def _solve(c: Counter) -> Optional[Tuple[int, Tuple[str, ...]]]:
-            key = _count_key(c)
+        def _solve(c: Counter, rem_elix: int) -> Optional[Tuple[int, Tuple[str, ...]]]:
+            key = _count_key(c, rem_elix)
             if key in memo:
                 return memo[key]
-            if all(v == 0 for v in key):
+            if all(v == 0 for v in key[:6]):
                 memo[key] = (0, ())
                 return (0, ())
 
             best: Optional[Tuple[int, Tuple[str, ...]]] = None
 
-            def _try(used: Tuple[int, ...], gain: int, label: str):
+            def _try(used: Tuple[int, ...], gain: int, label: str, elix_cost: int = 0):
                 nonlocal best
+                if elix_cost > rem_elix:
+                    return
                 nxt = Counter(c)
                 for p in used:
                     nxt[p] -= 1
                     if nxt[p] < 0:
                         return
-                sub = _solve(nxt)
+                # Non-single combos containing elixir_pip also consume per-die triggers (up to rem_elix)
+                extra = 0
+                next_rem_elix = rem_elix - elix_cost
+                if elixir_active and elix_cost == 0 and elixir_pip in used and next_rem_elix > 0:
+                    used_e = min(used.count(elixir_pip), next_rem_elix)
+                    extra += elixir_dmg * used_e
+                    next_rem_elix -= used_e
+                sub = _solve(nxt, next_rem_elix)
                 if sub is None:
                     return
-                extra = 0
-                if elixir_active and label != f"灵药{elixir_pip}" and elixir_pip in used:
-                    extra += elixir_dmg * used.count(elixir_pip)
                 if sleepless_two_active and label != "不夜2" and 2 in used:
                     extra += 100 * used.count(2)
                 total = gain + extra + sub[0]
@@ -250,9 +257,9 @@ class ScoringEngine:
                     if core_badge == CoreBadgeArchetype.DEEP_ROCK:
                         pts += 25
                     _try((5,), pts, "单5")
-                elif elixir_active and pip == elixir_pip:
-                    # 灵药徽记: 灵药点数可单选，每颗对敌造成 75(L1)/100(L2+) 直接伤害（上限 3/4 次）
-                    _try((pip,), elixir_dmg, f"灵药{pip}")
+                elif elixir_active and pip == elixir_pip and rem_elix > 0:
+                    # 灵药徽记: 每颗灵药点数消耗1次触发上限(L1/L2=3, L3=4)，单选不加分但对敌造成75/100直伤
+                    _try((pip,), elixir_dmg, f"灵药{pip}", elix_cost=1)
                 elif sleepless_two_active and pip == 2:
                     # 不夜徽记(收益标记>=3, 每回合首投): 2点可作为单方块选取，获得100分
                     _try((2,), 100, "不夜2")
@@ -260,7 +267,7 @@ class ScoringEngine:
             memo[key] = best
             return best
 
-        res = _solve(counts)
+        res = _solve(counts, elixir_rem_triggers if elixir_active else 0)
         if res is None:
             return None
         total, labels = res

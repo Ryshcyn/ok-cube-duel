@@ -116,6 +116,7 @@ class CubeDuelBattleTask(TriggerTask):
         self._pending_enemy_hp = None
         self._prev_turn_enemy_hp = None
         self._pending_board_sig = None
+        self._turn_elixir_pip = None
 
     def _reset_battle_session_state(self) -> None:
         self._weather = WeatherModifiers()
@@ -137,6 +138,7 @@ class CubeDuelBattleTask(TriggerTask):
         self._pending_enemy_hp = None
         self._prev_turn_enemy_hp = None
         self._pending_board_sig = None
+        self._turn_elixir_pip = None
 
     def enable(self):
         """Reset transient state on re-enable so mid-battle toggle immediately resumes & inspects HUD/weather."""
@@ -415,11 +417,14 @@ class CubeDuelBattleTask(TriggerTask):
             if core_badge == CoreBadgeArchetype.FLAME
             else False
         )
-        elixir_pip = (
+        hud_elixir_pip = (
             self._recognizer.detect_hud_elixir_pip(getattr(self, "frame", None))
             if core_badge == CoreBadgeArchetype.ELIXIR
             else None
         )
+        if hud_elixir_pip is not None:
+            self._turn_elixir_pip = hud_elixir_pip
+        elixir_pip = self._turn_elixir_pip if core_badge == CoreBadgeArchetype.ELIXIR else None
         state = self._recognizer.read_battle_state(
             self,
             core_badge=core_badge,
@@ -440,7 +445,7 @@ class CubeDuelBattleTask(TriggerTask):
         if state.enemy_hp is not None:
             state.enemy_hp = self._sanitize_enemy_hp(state.enemy_hp, phase)
 
-        # Auto-infer Elixir pip from 桂冠方块 (80893002) as fallback when HUD emblem not matched!
+        # Auto-infer & persist Elixir pip from 桂冠方块 (80893002) for the entire turn when HUD emblem wasn't matched!
         if (
             core_badge == CoreBadgeArchetype.ELIXIR
             and state.elixir_pip is None
@@ -450,6 +455,7 @@ class CubeDuelBattleTask(TriggerTask):
             for d in state.active_dice:
                 if d.dice_id == 80893002 and d.pip in (2, 3, 4, 6):
                     state.elixir_pip = d.pip
+                    self._turn_elixir_pip = d.pip
                     break
 
         # R5: 2-frame debounce on real frames during PLAYER_SELECT so roll-animation tail frames never trigger clicks
@@ -501,6 +507,7 @@ class CubeDuelBattleTask(TriggerTask):
             if self._has_rolled_in_battle and self._last_phase != BattlePhase.PLAYER_ROLL:
                 self._turn_number += 1
             self._has_rolled_in_battle = True
+            self._turn_elixir_pip = None
             self._turn_trackers.reset_for_new_turn(prev_busted=self._turn_trackers.prev_turn_busted)
             if self._detected_core_badge == CoreBadgeArchetype.FLAME:
                 heat_cap = 7 if self._detected_core_badge_level >= 3 else 8
@@ -587,8 +594,39 @@ class CubeDuelBattleTask(TriggerTask):
 
     def _try_fallback_recovery(self, state, solver: BattleSolver) -> bool:
         """Fallback when static rules find no combo yet the game remains in PLAYER_SELECT (>3.5s)."""
+        # 0. Clear any red-invalid selections first so probe clicks start from a clean board!
+        frame = getattr(self, "frame", None)
+        has_red = self._recognizer.has_red_invalid_selection(frame, state.active_dice)
+        if has_red:
+            red_pts = [d.center for d in state.active_dice if d.selected]
+            if red_pts:
+                self.log_info(f"兜底恢复: 先取消 {len(red_pts)} 颗红色无效选中方块")
+                self._actuator.select_dice(self, red_pts, click_delay=0.20)
+                self.sleep(0.25)
+                self._actuator.refresh_frame(self)
+                state = type(state)(
+                    phase=state.phase,
+                    player_hp=state.player_hp,
+                    enemy_hp=state.enemy_hp,
+                    turn_score=state.turn_score,
+                    kept_dice_count=state.kept_dice_count,
+                    active_dice=[type(d)(d.index, d.pip, d.center, False, d.dice_id, d.debuffed) for d in state.active_dice],
+                    core_badge=state.core_badge,
+                    is_speed_2x=state.is_speed_2x,
+                    weather=state.weather,
+                )
+
         # 1. Try standard FATE first (allows triples!), then RESONANCE pairs / DANCE 3-straights
-        for alt_badge in (CoreBadgeArchetype.FATE, CoreBadgeArchetype.RESONANCE, CoreBadgeArchetype.DANCE):
+        # (Skip alt-badge guesses if HUD already confirmed a specialized badge like 灵药/深岩/热焰/不夜!)
+        alt_badges = (
+            ()
+            if (
+                self._hud_core_badge_confirmed
+                and self._detected_core_badge in (CoreBadgeArchetype.ELIXIR, CoreBadgeArchetype.FLAME, CoreBadgeArchetype.SLEEPLESS, CoreBadgeArchetype.DEEP_ROCK)
+            )
+            else (CoreBadgeArchetype.FATE, CoreBadgeArchetype.RESONANCE, CoreBadgeArchetype.DANCE)
+        )
+        for alt_badge in alt_badges:
             if alt_badge == state.core_badge:
                 continue
             alt_state = type(state)(
@@ -610,23 +648,37 @@ class CubeDuelBattleTask(TriggerTask):
                         self._detected_core_badge = alt_badge
                     return True
 
-        # 2. Live UI probe: if any die is already selected and turn_score > 0, settle safely
+        # 2. Live UI probe: if any die is already validly selected (not red!) and turn_score > 0, settle safely
         base_score = self._recognizer.read_turn_score(self) or state.turn_score
-        if base_score > 0 and any(d.selected for d in state.active_dice):
+        no_combo_hint = _ocr_text(self, BattleRegions.NO_COMBO_HINT)
+        if (
+            base_score > 0
+            and any(d.selected for d in state.active_dice)
+            and "未选中" not in no_combo_hint
+            and not self._recognizer.has_red_invalid_selection(getattr(self, "frame", None), state.active_dice)
+        ):
             self.log_info(f"兜底恢复: 场上已有选中方块且得分 {base_score}，直接结算")
             self._actuator.click_settle(self)
             return True
 
-        # 3. Probe-click unselected dice to detect special-die / elixir-pip scoring
+        # 3. Probe-click unselected dice one-by-one to detect special-die / elixir-pip scoring (even 0-score direct damage!)
         for d in state.active_dice:
             if d.selected:
                 continue
-            self._actuator.click_norm(self, d.center, after_sleep=0.25)
+            self._actuator.click_norm(self, d.center, after_sleep=0.28)
             new_score = self._recognizer.read_turn_score(self)
-            if new_score is not None and new_score > base_score:
+            hint_after = _ocr_text(self, BattleRegions.NO_COMBO_HINT)
+            red_after = self._recognizer.has_red_invalid_selection(getattr(self, "frame", None), [d])
+            valid_hit = (
+                (new_score is not None and new_score > base_score)
+                or (not red_after and "未选中" not in hint_after and state.core_badge == CoreBadgeArchetype.ELIXIR)
+            )
+            if valid_hit:
                 self.log_info(f"兜底试探命中特殊计分方块(点数{d.pip}, 得分 {base_score}->{new_score})，执行结算")
                 self._actuator.click_settle(self)
                 return True
+            # Unclick the failed probe die so it doesn't pollute subsequent probes!
+            self._actuator.click_norm(self, d.center, after_sleep=0.22)
         return False
 
     def _execute_select_and_act(self, state, decision) -> bool:
@@ -707,11 +759,18 @@ class CubeDuelBattleTask(TriggerTask):
                 live_score = decision.expected_turn_score
 
         no_combo_hint = _ocr_text(self, BattleRegions.NO_COMBO_HINT)
-        has_invalid_warning = ("未选中任何得分组合" in no_combo_hint) or ("未选中" in no_combo_hint)
-        # If we just clicked NEW dice on a reroll with banked turn_score > 0 and score did not increase at all,
-        # the newly clicked subset is invalid in-game (e.g. picking 2-of-a-kind under a non-Resonance badge)!
+        has_red_invalid = self._recognizer.has_red_invalid_selection(getattr(self, "frame", None), state.active_dice)
+        has_invalid_warning = ("未选中任何得分组合" in no_combo_hint) or ("未选中" in no_combo_hint) or has_red_invalid
+        # Note: under 灵药徽记, picking a single Elixir die deals direct damage with +0 score (valid GREEN highlight!),
+        # so do NOT flag unchanged score as invalid when picking Elixir pip(s) without red border / warning!
+        is_elixir_zero_score_pick = (
+            state.core_badge == CoreBadgeArchetype.ELIXIR
+            and state.elixir_pip is not None
+            and any(state.active_dice[i].pip == state.elixir_pip for i in target_set if i < len(state.active_dice))
+        )
         score_unchanged_after_new_pick = (
             bool(to_select)
+            and (not is_elixir_zero_score_pick)
             and state.turn_score > 0
             and live_score is not None
             and live_score == state.turn_score
@@ -774,8 +833,10 @@ class CubeDuelBattleTask(TriggerTask):
         if state.core_badge == CoreBadgeArchetype.DANCE and len(target_set) >= 5:
             self._turn_trackers.dance_l3_used = True
         if state.core_badge == CoreBadgeArchetype.ELIXIR and state.elixir_pip is not None:
-            if any(state.active_dice[idx].pip == state.elixir_pip for idx in target_set if idx < len(state.active_dice)):
-                self._turn_trackers.elixir_triggers_used += 1
+            elix_cnt = sum(
+                1 for idx in target_set if idx < len(state.active_dice) and state.active_dice[idx].pip == state.elixir_pip
+            )
+            self._turn_trackers.elixir_triggers_used += elix_cnt
         if state.core_badge == CoreBadgeArchetype.FLAME and not state.blazing_state:
             heat_cap = 7 if state.core_badge_level >= 3 else 8
             for idx in target_set:

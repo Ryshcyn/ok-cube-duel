@@ -58,6 +58,20 @@ class TestV3P2CoreBadges(unittest.TestCase):
         )
         self.assertEqual(res_combo[0], 400 + 300)
 
+        # Reproduces 13:44 bug: L3 has 4 triggers total; after using 3 triggers on Roll 1 ([6,6,6]),
+        # on Roll 2 ([2,6,6]) ONLY 1 trigger remains -> picking ONE 6 is legal, picking TWO 6s is ILLEGAL!
+        self.assertIsNotNone(
+            self.scoring.score_exact_subset((6,), CoreBadgeArchetype.ELIXIR, elixir_pip=6, core_badge_level=3, turn_trackers=tr3)
+        )
+        self.assertIsNone(
+            self.scoring.score_exact_subset((6, 6), CoreBadgeArchetype.ELIXIR, elixir_pip=6, core_badge_level=3, turn_trackers=tr3)
+        )
+        choices_266 = self.scoring.enumerate_choices(
+            _dice([2, 6, 6]), core_badge=CoreBadgeArchetype.ELIXIR, elixir_pip=6, core_badge_level=3, turn_trackers=tr3
+        )
+        self.assertTrue(len(choices_266) >= 1)
+        self.assertTrue(all(len(c.die_indices) == 1 for c in choices_266))
+
     def test_sleepless_first_roll_two_legality_and_l3_settle_damage(self):
         tr_first = TurnTrackers(is_first_roll_of_turn=True)
         tr_later = TurnTrackers(is_first_roll_of_turn=False)

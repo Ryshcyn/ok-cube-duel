@@ -12,9 +12,9 @@ class BattleRegions:
     SPEED_BTN: Rect = (0.77, 0.02, 0.87, 0.09)
     SPEED_CLICK: Point = (0.82, 0.055)
 
-    # Selection prompt & no-combo warning
+    # Selection prompt & no-combo warning (y2=0.235 ensures "当前未选中任何得分组合" is never clipped)
     SELECT_PROMPT: Rect = (0.36, 0.17, 0.64, 0.27)
-    NO_COMBO_HINT: Rect = (0.35, 0.13, 0.65, 0.21)
+    NO_COMBO_HINT: Rect = (0.34, 0.14, 0.66, 0.235)
 
     # Enemy top-board turn score banner (appears during enemy turn)
     ENEMY_TURN_SCORE_LABEL: Rect = (0.40, 0.10, 0.60, 0.21)

@@ -188,25 +188,31 @@ class BattleRecognizer:
             return
         for pip_val in (2, 3, 4, 6):
             p = elixir_dir / f"elixir_{pip_val}.png"
-            if p.exists():
+            if not p.exists():
+                continue
+            try:
+                from PIL import Image
+                rgba = np.asarray(Image.open(p).convert("RGBA"))
+                # Alpha channel captures the exact white diamond pip silhouette over the badge background
+                self._elixir_templates[pip_val] = rgba[:, :, 3].astype(np.float32)
+            except Exception:
                 self._elixir_templates[pip_val] = _to_gray(_load_png_rgb(p))
 
-    def detect_hud_elixir_pip(self, frame: Optional[np.ndarray], threshold: float = 0.62) -> Optional[int]:
-        """Detect active 灵药点数 (2/3/4/6) badge icon near bottom-left Core Badge HUD."""
+    def detect_hud_elixir_pip(self, frame: Optional[np.ndarray], threshold: float = 0.58) -> Optional[int]:
+        """Detect active 灵药点数 (2/3/4/6) emblem on bottom-left Core Badge hexagon via alpha-shape NCC."""
         if frame is None or not self._elixir_templates:
             return None
-        # Search around Core Badge hexagon where the Elixir pip emblem renders
-        roi = _crop_norm(frame, (0.050, 0.720, 0.175, 0.905))
+        roi = _crop_norm(frame, (0.080, 0.785, 0.122, 0.855))
         if roi.size == 0:
             return None
         roi_g = _to_gray(roi)
         scale = frame.shape[1] / 1920.0
-        best_pip: Optional[int] = None
-        best_sc = threshold
+        scores: Dict[int, float] = {}
         for pip_val, tmpl in self._elixir_templates.items():
-            for mult in (0.45, 0.60, 0.78):
-                tw = max(12, int(round(tmpl.shape[1] * scale * mult)))
-                th = max(12, int(round(tmpl.shape[0] * scale * mult)))
+            best_for_pip = -1.0
+            for mult in (0.28, 0.34, 0.40, 0.46, 0.52):
+                tw = max(10, int(round(tmpl.shape[1] * scale * mult)))
+                th = max(10, int(round(tmpl.shape[0] * scale * mult)))
                 if th >= roi_g.shape[0] or tw >= roi_g.shape[1]:
                     continue
                 ys = np.linspace(0, tmpl.shape[0] - 1, th).astype(np.int32)
@@ -214,10 +220,47 @@ class BattleRecognizer:
                 t_sub = tmpl[np.ix_(ys, xs)]
                 res = _ncc_match(roi_g, t_sub)
                 sc = float(res.max())
-                if sc > best_sc:
-                    best_sc = sc
-                    best_pip = pip_val
-        return best_pip
+                if sc > best_for_pip:
+                    best_for_pip = sc
+            scores[pip_val] = best_for_pip
+        ranked = sorted(((sc, p) for p, sc in scores.items()), reverse=True)
+        if not ranked:
+            return None
+        top1_sc, top1_pip = ranked[0]
+        top2_sc = ranked[1][0] if len(ranked) > 1 else -1.0
+        if top1_sc >= threshold and (top1_sc - top2_sc >= 0.05 or top1_sc >= 0.68):
+            return top1_pip
+        return None
+
+    @staticmethod
+    def has_red_invalid_selection(frame: Optional[np.ndarray], dice: List[RolledDie]) -> bool:
+        """Return True if any die diamond badge currently glows coral-red (invalid combo selection)."""
+        if frame is None or frame.ndim != 3 or not dice:
+            return False
+        h, w = frame.shape[:2]
+        band_rect = BattleRegions.PIP_BAND
+        band = _crop_norm(frame, band_rect)
+        if band.size == 0:
+            return False
+        x_off = int(band_rect[0] * w)
+        scale = w / 1920.0
+        rad = int(round(28 * scale))
+        cy_local = band.shape[0] // 2
+        for d in dice:
+            cx_local = int(round(d.center[0] * w)) - x_off
+            patch = band[
+                max(0, cy_local - rad) : min(band.shape[0], cy_local + rad),
+                max(0, cx_local - rad) : min(band.shape[1], cx_local + rad),
+            ]
+            if patch.size == 0:
+                continue
+            p = patch.astype(np.int16)
+            b, g, r = p[:, :, 0], p[:, :, 1], p[:, :, 2]
+            cyan_green = float(np.mean((g > 150) & (g - r > 35)))
+            coral_red = float(np.mean((r > 160) & (r - g > 55) & (r - b > 45)))
+            if coral_red > 0.08 and cyan_green < 0.04:
+                return True
+        return False
 
     def read_turn_score(self, task) -> Optional[int]:
         """Read bottom Turn Score using dedicated 0-9 DigitRecognizer first, falling back to OCR."""
