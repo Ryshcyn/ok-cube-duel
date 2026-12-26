@@ -29,6 +29,7 @@ except ImportError:
         WeatherModifiers,
     )
     from engine.weather_parser import parse_weather
+from .digit_recognizer import DigitRecognizer
 from .icon_matcher import IconMatcher
 from .regions import BattleRegions, Rect
 
@@ -175,8 +176,81 @@ class BattleRecognizer:
         self.templates_dir = Path(templates_dir) if templates_dir else DEFAULT_TEMPLATES_DIR
         self.pip_threshold = pip_threshold
         self._pip_templates: Dict[int, List[np.ndarray]] = {}
+        self._elixir_templates: Dict[int, np.ndarray] = {}
         self._icon_matcher = IconMatcher()
+        self._digit_recognizer = DigitRecognizer()
         self._load_pip_templates()
+        self._load_elixir_templates()
+
+    def _load_elixir_templates(self) -> None:
+        elixir_dir = self.templates_dir / "elixir"
+        if not elixir_dir.exists():
+            return
+        for pip_val in (2, 3, 4, 6):
+            p = elixir_dir / f"elixir_{pip_val}.png"
+            if p.exists():
+                self._elixir_templates[pip_val] = _to_gray(_load_png_rgb(p))
+
+    def detect_hud_elixir_pip(self, frame: Optional[np.ndarray], threshold: float = 0.62) -> Optional[int]:
+        """Detect active 灵药点数 (2/3/4/6) badge icon near bottom-left Core Badge HUD."""
+        if frame is None or not self._elixir_templates:
+            return None
+        # Search around Core Badge hexagon where the Elixir pip emblem renders
+        roi = _crop_norm(frame, (0.050, 0.720, 0.175, 0.905))
+        if roi.size == 0:
+            return None
+        roi_g = _to_gray(roi)
+        scale = frame.shape[1] / 1920.0
+        best_pip: Optional[int] = None
+        best_sc = threshold
+        for pip_val, tmpl in self._elixir_templates.items():
+            for mult in (0.45, 0.60, 0.78):
+                tw = max(12, int(round(tmpl.shape[1] * scale * mult)))
+                th = max(12, int(round(tmpl.shape[0] * scale * mult)))
+                if th >= roi_g.shape[0] or tw >= roi_g.shape[1]:
+                    continue
+                ys = np.linspace(0, tmpl.shape[0] - 1, th).astype(np.int32)
+                xs = np.linspace(0, tmpl.shape[1] - 1, tw).astype(np.int32)
+                t_sub = tmpl[np.ix_(ys, xs)]
+                res = _ncc_match(roi_g, t_sub)
+                sc = float(res.max())
+                if sc > best_sc:
+                    best_sc = sc
+                    best_pip = pip_val
+        return best_pip
+
+    def read_turn_score(self, task) -> Optional[int]:
+        """Read bottom Turn Score using dedicated 0-9 DigitRecognizer first, falling back to OCR."""
+        frame = getattr(task, "frame", None)
+        if frame is not None and self._digit_recognizer.loaded:
+            val, conf = self._digit_recognizer.read_int(
+                frame, BattleRegions.TURN_SCORE_VALUE, min_conf=0.52, ignore_left_icon=False
+            )
+            if val is not None and conf >= 0.55:
+                return val
+        return _parse_int(_ocr_text(task, BattleRegions.TURN_SCORE_VALUE))
+
+    def read_player_hp(self, task) -> Optional[int]:
+        """Read Player HP using dedicated 0-9 DigitRecognizer first, falling back to OCR."""
+        frame = getattr(task, "frame", None)
+        if frame is not None and self._digit_recognizer.loaded:
+            val, conf = self._digit_recognizer.read_int(
+                frame, BattleRegions.PLAYER_HP, min_conf=0.50, ignore_left_icon=True
+            )
+            if val is not None and conf >= 0.52:
+                return val
+        return _parse_int(_ocr_text(task, BattleRegions.PLAYER_HP))
+
+    def read_enemy_hp(self, task) -> Optional[int]:
+        """Read Enemy HP using dedicated 0-9 DigitRecognizer first, falling back to OCR."""
+        frame = getattr(task, "frame", None)
+        if frame is not None and self._digit_recognizer.loaded:
+            val, conf = self._digit_recognizer.read_int(
+                frame, BattleRegions.ENEMY_HP, min_conf=0.50, ignore_left_icon=True
+            )
+            if val is not None and conf >= 0.52:
+                return val
+        return _parse_int(_ocr_text(task, BattleRegions.ENEMY_HP))
 
     def detect_hud_core_badge(self, frame: Optional[np.ndarray]) -> Optional[CoreBadgeArchetype]:
         """Directly identify the player's equipped Core Badge from the bottom-left HUD hexagon."""
@@ -366,18 +440,34 @@ class BattleRecognizer:
                     self._pip_templates.setdefault(pip_val, []).append(_to_gray(arr))
 
     def detect_phase(self, task) -> BattlePhase:
-        """Fast phase classifier using targeted ROI OCR."""
-        # 0. Battle-start special effect popup ("点击任意空白处继续" / "点击空白区域关闭")
+        """Fast frequency-ordered phase classifier using targeted ROI OCR (3-5 OCR calls during active turns)."""
+        # 0. Modal overlays first (can appear on top of battle board)
         continue_hint = _ocr_text(task, BattleRegions.POPUP_CONTINUE_HINT)
         if "点击任意空白" in continue_hint or "点击空白" in continue_hint or "任意位置继续" in continue_hint:
             return BattlePhase.POPUP_CLICK_CONTINUE
 
-        # 0b. Tutorial modal ("玩法说明" / "基本操作" / "连击与空掷")
         tut_text = _ocr_text(task, BattleRegions.TUTORIAL_LEFT_PANEL)
         if any(k in tut_text for k in ("玩法说明", "基本操作", "连击与空掷", "规则说明")):
             return BattlePhase.POPUP_TUTORIAL
 
-        # 1. Victory Step 1 (数据回顾 -> 下一步) & Step 2 (获胜奖励 / 胜利 -> 确定) / Defeat
+        # 1. High-frequency active combat phases (PLAYER_SELECT / PLAYER_ROLL / ENEMY_TURN)
+        select_prompt = _ocr_text(task, BattleRegions.SELECT_PROMPT)
+        if "选择需要计分" in select_prompt:
+            return BattlePhase.PLAYER_SELECT
+
+        settle_text = _ocr_text(task, BattleRegions.SETTLE_BTN)
+        if "投掷" in settle_text:
+            return BattlePhase.PLAYER_ROLL
+        if "结算" in settle_text:
+            reroll_text = _ocr_text(task, BattleRegions.REROLL_BTN)
+            if "重投" in reroll_text:
+                return BattlePhase.PLAYER_SELECT
+
+        enemy_banner = _ocr_text(task, BattleRegions.ENEMY_TURN_SCORE_LABEL)
+        if "本回合得分" in enemy_banner:
+            return BattlePhase.ENEMY_TURN
+
+        # 2. Settlement screens (Victory Step 1 -> 下一步, Victory Step 2 / Defeat -> 确定)
         next_btn_text = _ocr_text(task, BattleRegions.VICTORY_NEXT_BTN)
         if "下一步" in next_btn_text:
             stats_text = _ocr_text(task, BattleRegions.VICTORY_STATS_HEADER)
@@ -394,28 +484,12 @@ class BattleRecognizer:
         if "确定" in confirm_text and ("奖励" in victory_text or "对手" in _ocr_text(task, BattleRegions.RESULT_NEXT_BTN)):
             return BattlePhase.VICTORY
 
-        # 2. Pre-battle challenge screen -> explicitly out of battle
+        # 3. Pre-battle challenge screen -> explicitly out of battle
         start_text = _ocr_text(task, BattleRegions.CHALLENGE_START_BTN)
         if "开始挑战" in start_text:
             return BattlePhase.OUT_OF_BATTLE
 
-        # 3. Player selection phase: prompt + reroll/settle buttons
-        select_prompt = _ocr_text(task, BattleRegions.SELECT_PROMPT)
-        reroll_text = _ocr_text(task, BattleRegions.REROLL_BTN)
-        settle_text = _ocr_text(task, BattleRegions.SETTLE_BTN)
-        if "选择需要计分" in select_prompt or ("重投" in reroll_text and "结算" in settle_text):
-            return BattlePhase.PLAYER_SELECT
-
-        # 4. Player initial roll phase: 「投掷」 button at bottom-right
-        if "投掷" in settle_text:
-            return BattlePhase.PLAYER_ROLL
-
-        # 5. Enemy turn banner at top of board
-        enemy_banner = _ocr_text(task, BattleRegions.ENEMY_TURN_SCORE_LABEL)
-        if "本回合得分" in enemy_banner:
-            return BattlePhase.ENEMY_TURN
-
-        # 6. Check if we are still in battle (2.0X speed control visible at top-right)
+        # 4. In-battle animation fallback (2.0X speed control visible at top-right)
         speed_text = _ocr_text(task, BattleRegions.SPEED_BTN)
         if "1.0" in speed_text or "2.0" in speed_text or "X" in speed_text.upper():
             return BattlePhase.ANIMATION_WAIT
@@ -513,18 +587,26 @@ class BattleRecognizer:
 
     @staticmethod
     def _is_die_debuffed(frame: np.ndarray, center: Tuple[float, float]) -> bool:
-        """Detect vivid purple/magenta enemy debuff aura around a 3D board die (e.g. 衡平·X)."""
+        """Detect vivid purple/magenta enemy debuff aura in the OUTER ring around a 3D die.
+
+        Excludes the inner die body so naturally purple dice (紫晶/星痕/深紫) are never falsely flagged!
+        """
         cx, cy = center
         halo = _crop_norm(
             frame,
-            (max(0.0, cx - 0.032), max(0.0, cy - 0.048), min(1.0, cx + 0.032), min(1.0, cy + 0.048)),
+            (max(0.0, cx - 0.033), max(0.0, cy - 0.056), min(1.0, cx + 0.033), min(1.0, cy + 0.056)),
         )
         if halo.size == 0 or halo.ndim != 3:
             return False
-        p = halo.astype(np.int16)
-        b, g, r = p[:, :, 0], p[:, :, 1], p[:, :, 2]
-        purple_ratio = float(np.mean((b > 115) & (r > 95) & (b - g > 22) & (r - g > 12)))
-        return purple_ratio >= 0.08
+        hh, hw = halo.shape[:2]
+        if hh < 10 or hw < 10:
+            return False
+        ring = np.ones((hh, hw), dtype=bool)
+        ring[int(hh * 0.16) : int(hh * 0.84), int(hw * 0.16) : int(hw * 0.84)] = False
+        p = halo[ring].astype(np.int16)
+        b, g, r = p[:, 0], p[:, 1], p[:, 2]
+        glow_ratio = float(np.mean((b > 175) & (r > 135) & (b - g > 30) & (r - g > 15)))
+        return glow_ratio >= 0.025
 
     def _detect_dark_gold_die_index(
         self, frame: np.ndarray, centers: List[Tuple[float, float]]
@@ -632,8 +714,13 @@ class BattleRecognizer:
         hot_dice_triggered: bool = False,
         turn_number: int = 1,
         elixir_pip: Optional[int] = None,
+        core_badge_level: int = 3,
+        remaining_dice_pool: Tuple[int, ...] = (),
+        turn_trackers=None,
+        phase: Optional[BattlePhase] = None,
     ) -> BattleState:
-        phase = self.detect_phase(task)
+        if phase is None:
+            phase = self.detect_phase(task)
         state = BattleState(
             phase=phase,
             core_badge=core_badge,
@@ -645,7 +732,11 @@ class BattleRecognizer:
             hot_dice_triggered=hot_dice_triggered,
             turn_number=turn_number,
             elixir_pip=elixir_pip,
+            core_badge_level=core_badge_level,
+            remaining_dice_pool=remaining_dice_pool,
         )
+        if turn_trackers is not None:
+            state.turn_trackers = turn_trackers
 
         if phase not in (BattlePhase.PLAYER_ROLL, BattlePhase.PLAYER_SELECT):
             return state
@@ -657,18 +748,19 @@ class BattleRecognizer:
         elif "1.0" in speed_text:
             state.is_speed_2x = False
 
-        # Read Player HP & Enemy HP
-        state.player_hp = _parse_int(_ocr_text(task, BattleRegions.PLAYER_HP))
-        state.enemy_hp = _parse_int(_ocr_text(task, BattleRegions.ENEMY_HP))
+        # Read Player HP & Enemy HP via dedicated 0-9 DigitRecognizer (OCR fallback)
+        state.player_hp = self.read_player_hp(task)
+        state.enemy_hp = self.read_enemy_hp(task)
 
         if phase == BattlePhase.PLAYER_SELECT:
-            score_val = _parse_int(_ocr_text(task, BattleRegions.TURN_SCORE_VALUE))
+            score_val = self.read_turn_score(task)
             state.turn_score = score_val if score_val is not None else 0
             no_combo = _ocr_text(task, BattleRegions.NO_COMBO_HINT)
             state.has_no_combo_hint = "未选中" in no_combo
 
+            match_pool = remaining_dice_pool if remaining_dice_pool else equipped_dice_pool
             frame = getattr(task, "frame", None)
-            dice = self.detect_pips_from_frame(frame, equipped_dice_pool=equipped_dice_pool) if frame is not None else []
+            dice = self.detect_pips_from_frame(frame, equipped_dice_pool=match_pool) if frame is not None else []
             if not dice:
                 dice = self.detect_pips_via_ocr(task)
             state.active_dice = dice

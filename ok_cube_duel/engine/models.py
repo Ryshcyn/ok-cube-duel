@@ -154,6 +154,65 @@ class WeatherModifiers:
     select_self_damage: bool = False
     avoid_pair_triple_damage: bool = False
 
+    def is_non_empty(self) -> bool:
+        """Return True if a known stage special effect name or any non-default rule modifier is active."""
+        return bool(
+            self.name.strip()
+            or self.min_select_count > 1
+            or self.max_select_count < 10
+            or self.min_settle_score > 0
+            or self.single_die_extra_pips
+            or self.avoid_select_one
+            or self.avoid_even_select
+            or self.high_bust_penalty
+            or self.reroll_halve_risk
+            or self.require_hot_dice_to_kill
+            or self.penalized_pips
+            or self.prefer_hot_dice
+            or self.prefer_single_die
+            or self.odd_turn_penalty
+            or self.early_turns_penalty
+            or self.disable_badges
+            or self.damage_cap_active
+            or self.select_self_damage
+            or self.avoid_pair_triple_damage
+        )
+
+
+@dataclass
+class TurnTrackers:
+    """Per-turn and once-per-battle effect trackers for accurate scoring and DP evaluation."""
+    select_count: int = 0
+    picked_pips_mask: int = 0
+    first_triple_used: bool = False
+    first_4plus_used: bool = False
+    first_2minus_used: bool = False
+    first_4straight_used: bool = False
+    first_2pairs_used: bool = False
+    walkman_used: bool = False
+    camera_active: bool = False
+    dance_l3_used: bool = False
+    elixir_triggers_used: int = 0
+    is_first_roll_of_turn: bool = True
+    fool_ship_used_in_battle: bool = False
+    prev_turn_busted: bool = False
+    heat_energy: float = 0.0
+
+    def reset_for_new_turn(self, prev_busted: bool = False) -> None:
+        self.select_count = 0
+        self.picked_pips_mask = 0
+        self.first_triple_used = False
+        self.first_4plus_used = False
+        self.first_2minus_used = False
+        self.first_4straight_used = False
+        self.first_2pairs_used = False
+        self.walkman_used = False
+        self.camera_active = False
+        self.dance_l3_used = False
+        self.elixir_triggers_used = 0
+        self.is_first_roll_of_turn = True
+        self.prev_turn_busted = prev_busted
+
 
 @dataclass
 class BattleState:
@@ -172,9 +231,11 @@ class BattleState:
     hot_dice_triggered: bool = False
     turn_number: int = 1
     weather: WeatherModifiers = field(default_factory=WeatherModifiers)
-    core_badge_level: int = 1
+    core_badge_level: int = 3
     equipped_badge_ids: Tuple[int, ...] = ()
     equipped_dice_pool: Tuple[int, ...] = ()
+    remaining_dice_pool: Tuple[int, ...] = ()
+    turn_trackers: TurnTrackers = field(default_factory=TurnTrackers)
 
 
 @dataclass(frozen=True)
@@ -191,6 +252,7 @@ class BattleDecision:
     select_indices: Tuple[int, ...] = ()
     expected_turn_score: int = 0
     reason: str = ""
+    alternatives_summary: str = ""
 
 
 @dataclass(frozen=True)

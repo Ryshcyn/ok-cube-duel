@@ -24,9 +24,9 @@ class BattleRegions:
     PIP_BAND: Rect = (0.24, 0.515, 0.76, 0.575)
     KEPT_DICE_STACK: Rect = (0.22, 0.12, 0.28, 0.44)
 
-    # Bottom player turn score
-    TURN_SCORE_LABEL: Rect = (0.42, 0.72, 0.58, 0.78)
-    TURN_SCORE_VALUE: Rect = (0.42, 0.76, 0.58, 0.85)
+    # Bottom player turn score (y1=0.738 covers both default y=0.772 and combo-shifted y=0.745!)
+    TURN_SCORE_LABEL: Rect = (0.42, 0.70, 0.58, 0.76)
+    TURN_SCORE_VALUE: Rect = (0.40, 0.738, 0.60, 0.850)
 
     # Player & Enemy HP numbers + Bottom-left Core Badge & Collectible HUD icons
     PLAYER_HP: Rect = (0.21, 0.83, 0.34, 0.90)

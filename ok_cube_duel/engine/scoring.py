@@ -3,7 +3,7 @@ from collections import Counter
 from itertools import combinations
 from typing import Dict, List, Optional, Tuple
 
-from .models import ComboChoice, CoreBadgeArchetype, RolledDie, WeatherModifiers
+from .models import ComboChoice, CoreBadgeArchetype, RolledDie, TurnTrackers, WeatherModifiers
 from .rules_loader import RulesRepository
 
 # Default scoring table fallback (matches BinData/DiceGame/dicegamescorelist.json)
@@ -60,6 +60,12 @@ class ScoringEngine:
         core_badge: CoreBadgeArchetype = CoreBadgeArchetype.FATE,
         elixir_pip: Optional[int] = None,
         equipped_badge_ids: Tuple[int, ...] = (),
+        core_badge_level: int = 3,
+        turn_trackers: Optional[TurnTrackers] = None,
+        benefit_marks: int = 0,
+        turn_number: int = 1,
+        player_hp: Optional[int] = None,
+        enemy_hp: Optional[int] = None,
     ) -> Optional[Tuple[int, Tuple[str, ...]]]:
         """Return (score, combo_labels) if EVERY die in `pips` contributes to valid scoring combos.
         Returns None if any die in `pips` is a non-scoring dead die.
@@ -68,21 +74,100 @@ class ScoringEngine:
             return None
 
         bmods = self._aggregate_badge_mods(equipped_badge_ids)
+        badge_set = set(equipped_badge_ids or ())
+        tr = turn_trackers or TurnTrackers()
         sorted_pips = tuple(sorted(pips))
         n = len(sorted_pips)
+        elixir_max = 4 if core_badge_level >= 3 else 3
+        elixir_dmg = 100 if core_badge_level >= 2 else 75
+        elixir_active = (
+            core_badge == CoreBadgeArchetype.ELIXIR
+            and elixir_pip is not None
+            and tr.elixir_triggers_used < elixir_max
+        )
+        sleepless_two_active = (
+            core_badge == CoreBadgeArchetype.SLEEPLESS
+            and benefit_marks >= 3
+            and tr.is_first_roll_of_turn
+        )
+
+        # Conditional global score multipliers from Collectibles (P3)
+        extra_mult = 0.0
+        if 80895024 in badge_set and tr.camera_active:  # 口袋相机: 连击后后续组合+10%
+            extra_mult += 0.10
+        if 80895019 in badge_set and tr.prev_turn_busted and tr.select_count == 0:  # 收录仪: 上回合空掷首轮+30%
+            extra_mult += 0.30
+        if 80895027 in badge_set and turn_number <= 2:  # 气泡陷阱: 前两回合+10%
+            extra_mult += 0.10
+        if 80895016 in badge_set and player_hp is not None and enemy_hp is not None and player_hp < enemy_hp:  # 便携炊具
+            extra_mult += 0.10
+
+        def _apply_collectible_post_bonuses(score_val: int, lbls: Tuple[str, ...]) -> int:
+            out = int(round(score_val * (1.0 + extra_mult)))
+            # 激励之手 (80895012): 单次仅选取2枚单方块 -> 基础分+30%
+            if 80895012 in badge_set and n == 2 and all(l.startswith("单") for l in lbls):
+                out = int(round(out * 1.30))
+            # 黄铜钥匙 (80895005): >=4枚 +100 (1/turn)
+            if 80895005 in badge_set and n >= 4 and not tr.first_4plus_used:
+                out += 100
+            # 赤红钥匙 (80895006): <=2枚 +100 (1/turn)
+            if 80895006 in badge_set and n <= 2 and not tr.first_2minus_used:
+                out += 100
+            # 澈电晶体 (80895013): 正好3枚 +100
+            if 80895013 in badge_set and n == 3:
+                out += 100
+            # 珠光贝母 (80895033): >=4枚顺子 +150 (1/turn)
+            if 80895033 in badge_set and not tr.first_4straight_used:
+                if any(l.startswith("顺子") and "-" in l and (int(l.split("-")[1]) - int(l.split("-")[0][-1]) + 1) >= 4 for l in lbls):
+                    out += 150
+            # 偏斜裂隙 (80895034): >=2组对子 +150 (1/turn)
+            if 80895034 in badge_set and not tr.first_2pairs_used:
+                if sum(1 for l in lbls if l.startswith("对子")) >= 2:
+                    out += 150
+            # 多功能刀具 (80895017): 敌方低血且本回合首次选取 +150
+            if 80895017 in badge_set and tr.select_count == 0 and enemy_hp is not None and enemy_hp <= 1000:
+                out += 150
+            # 超速罚单 (80895042): 每选取1枚方块直伤20
+            if 80895042 in badge_set:
+                out += 20 * n
+            # 赝作星声 (80895045): 每回合首次选取每枚直伤30
+            if 80895045 in badge_set and tr.select_count == 0:
+                out += 30 * n
+            # 不稳节律 (80895011): 第3次选取直伤100
+            if 80895011 in badge_set and tr.select_count == 2:
+                out += 100
+            # 沉梦安瓿 (80895043): 对子/三对/同点回血100 (低血时计60等效价值)
+            if 80895043 in badge_set and player_hp is not None and player_hp < 1800:
+                pk_cnt = sum(1 for l in lbls if l.startswith("对子") or l == "三对" or "个" in l)
+                out += 60 * pk_cnt
+            return out
 
         # 1. Whole-subset special combos (6-straight, 3-pairs)
         if n == 6 and sorted_pips == (1, 2, 3, 4, 5, 6):
             base = self.score_table.get(sorted_pips, 1500)
-            sc = int(round(base * (1.0 + bmods["straight_mult"]) * (1.0 + bmods["all_score_mult"]))) + bmods["per_die_bonus"] * 6
-            return (sc, ("顺子1-6",))
+            dance_st_bonus = 0.20 if (core_badge == CoreBadgeArchetype.DANCE and core_badge_level >= 2) else 0.0
+            deep_rock_4_mult = 1.20 if (core_badge == CoreBadgeArchetype.DEEP_ROCK and core_badge_level >= 2) else 1.0
+            sc = int(round(base * (1.0 + dance_st_bonus + bmods["straight_mult"]) * deep_rock_4_mult))
+            if core_badge == CoreBadgeArchetype.DANCE and core_badge_level >= 3 and not tr.dance_l3_used:
+                sc = int(round(sc * 1.20))
+            sc = int(round(sc * (1.0 + bmods["all_score_mult"]))) + bmods["per_die_bonus"] * 6
+            if elixir_active and elixir_pip in sorted_pips:
+                sc += elixir_dmg * sorted_pips.count(elixir_pip)
+            if sleepless_two_active:
+                sc += 100 * sorted_pips.count(2)
+            return (_apply_collectible_post_bonuses(sc, ("顺子1-6",)), ("顺子1-6",))
 
         if n == 6 and core_badge not in (CoreBadgeArchetype.RESONANCE, CoreBadgeArchetype.DANCE):
             counts = Counter(sorted_pips)
             if len(counts) == 3 and all(c == 2 for c in counts.values()):
                 base = self.score_table.get(sorted_pips, 1000)
-                sc = int(round(base * (1.0 + bmods["pair_mult"]) * (1.0 + bmods["all_score_mult"]))) + bmods["per_die_bonus"] * 6
-                return (sc, ("三对",))
+                deep_rock_4_mult = 1.20 if (core_badge == CoreBadgeArchetype.DEEP_ROCK and core_badge_level >= 2) else 1.0
+                sc = int(round(base * (1.0 + bmods["pair_mult"]) * deep_rock_4_mult * (1.0 + bmods["all_score_mult"]))) + bmods["per_die_bonus"] * 6
+                if elixir_active and elixir_pip in sorted_pips:
+                    sc += elixir_dmg * sorted_pips.count(elixir_pip)
+                if sleepless_two_active:
+                    sc += 100 * sorted_pips.count(2)
+                return (_apply_collectible_post_bonuses(sc, ("三对",)), ("三对",))
 
         # 2. Best partition of `sorted_pips` into atomic scoring combos via memoized DFS
         counts = Counter(sorted_pips)
@@ -111,22 +196,28 @@ class ScoringEngine:
                 sub = _solve(nxt)
                 if sub is None:
                     return
-                total = gain + sub[0]
+                extra = 0
+                if elixir_active and label != f"灵药{elixir_pip}" and elixir_pip in used:
+                    extra += elixir_dmg * used.count(elixir_pip)
+                if sleepless_two_active and label != "不夜2" and 2 in used:
+                    extra += 100 * used.count(2)
+                total = gain + extra + sub[0]
                 if best is None or total > best[0]:
                     best = (total, (label,) + sub[1])
 
             # Straights
             if core_badge == CoreBadgeArchetype.DANCE:
+                dance_st_mult = (1.20 if core_badge_level >= 2 else 1.0) + bmods["straight_mult"]
                 for straight, pts in DANCE_STRAIGHT_SCORES.items():
                     if all(c[p] >= 1 for p in straight):
-                        # 共舞 L2+: 顺子基础分提高 20%
-                        adj = int(round(pts * (1.20 + bmods["straight_mult"])))
+                        adj = int(round(pts * dance_st_mult))
                         _try(straight, adj, f"顺子{straight[0]}-{straight[-1]}")
             else:
+                deep_rock_4_mult = 1.20 if (core_badge == CoreBadgeArchetype.DEEP_ROCK and core_badge_level >= 2) else 1.0
                 for straight, default_pts in (((1, 2, 3, 4, 5), 500), ((2, 3, 4, 5, 6), 750)):
                     if all(c[p] >= 1 for p in straight):
                         base_pts = self.score_table.get(straight, default_pts)
-                        adj = int(round(base_pts * (1.0 + bmods["straight_mult"])))
+                        adj = int(round(base_pts * (1.0 + bmods["straight_mult"]) * deep_rock_4_mult))
                         _try(straight, adj, f"顺子{straight[0]}-{straight[-1]}")
 
             # Of-a-kind / Pairs
@@ -144,7 +235,8 @@ class ScoringEngine:
                         combo = (pip,) * k
                         default_pts = BASE_THREE_KIND[pip] * (2 ** (k - 3))
                         pts = self.score_table.get(combo, default_pts)
-                        adj = int(round(pts * (1.0 + bmods["pair_mult"]))) + bmods["triple_bonus"]
+                        dr_mult = 1.20 if (core_badge == CoreBadgeArchetype.DEEP_ROCK and core_badge_level >= 2 and k >= 4) else 1.0
+                        adj = int(round(pts * (1.0 + bmods["pair_mult"]) * dr_mult))
                         _try(combo, adj, f"{k}个{pip}")
 
                 # Single 1 / 5 (深岩徽记 L1 verified from config: 单1 +50, 单5 +25)
@@ -158,13 +250,12 @@ class ScoringEngine:
                     if core_badge == CoreBadgeArchetype.DEEP_ROCK:
                         pts += 25
                     _try((5,), pts, "单5")
-                elif (
-                    core_badge == CoreBadgeArchetype.ELIXIR
-                    and elixir_pip is not None
-                    and pip == elixir_pip
-                ):
-                    # 灵药徽记: 灵药点数可单选，每颗对敌造成 75~100 直接伤害（计 85 等效价值以驱动选骰与全消连击）
-                    _try((pip,), 85, f"灵药{pip}")
+                elif elixir_active and pip == elixir_pip:
+                    # 灵药徽记: 灵药点数可单选，每颗对敌造成 75(L1)/100(L2+) 直接伤害（上限 3/4 次）
+                    _try((pip,), elixir_dmg, f"灵药{pip}")
+                elif sleepless_two_active and pip == 2:
+                    # 不夜徽记(收益标记>=3, 每回合首投): 2点可作为单方块选取，获得100分
+                    _try((2,), 100, "不夜2")
 
             memo[key] = best
             return best
@@ -173,19 +264,23 @@ class ScoringEngine:
         if res is None:
             return None
         total, labels = res
-        # 聚响徽记 L2/L3 exact bonuses:
+        # 聚响徽记 L2/L3 exact bonuses (gated by core_badge_level):
         # L2: >=2 pairs selected together -> +10% base score
         # L3: all selected combos are pairs -> +50 flat bonus
         if core_badge == CoreBadgeArchetype.RESONANCE and labels:
             pair_count = sum(1 for lbl in labels if lbl.startswith("对子"))
-            if pair_count >= 2:
+            if core_badge_level >= 2 and pair_count >= 2:
                 total = int(round(total * 1.10))
-            if pair_count == len(labels):
+            if core_badge_level >= 3 and pair_count == len(labels):
                 total += 50
-        # 共舞 L3: 同时选取 >=5 颗方块时额外造成 20% 分数伤害
-        if core_badge == CoreBadgeArchetype.DANCE and n >= 5:
+        # 共舞 L3: 同时选取 >=5 颗方块时额外造成 20% 分数伤害（每回合限1次）
+        if core_badge == CoreBadgeArchetype.DANCE and core_badge_level >= 3 and n >= 5 and not tr.dance_l3_used:
             total = int(round(total * 1.20))
         total = int(round(total * (1.0 + bmods["all_score_mult"]))) + bmods["per_die_bonus"] * n
+        # 便携燃料 (80895010): 每回合首次选取「同点」时，额外获得 120 点分数（不叠乘 pair_mult，每回合仅触发一次）
+        if bmods["triple_bonus"] > 0 and not tr.first_triple_used and any("个" in lbl for lbl in labels):
+            total += bmods["triple_bonus"]
+        total = _apply_collectible_post_bonuses(total, labels)
         return (total, labels)
 
     def enumerate_choices(
@@ -198,6 +293,10 @@ class ScoringEngine:
         blazing_state: bool = False,
         benefit_marks: int = 0,
         player_hp: Optional[int] = None,
+        core_badge_level: int = 3,
+        turn_trackers: Optional[TurnTrackers] = None,
+        turn_number: int = 1,
+        enemy_hp: Optional[int] = None,
     ) -> List[ComboChoice]:
         """Enumerate all valid non-empty die index subsets, honoring all 7 badges, 40 special dice, and weather."""
         n = len(dice)
@@ -230,6 +329,11 @@ class ScoringEngine:
                     weather=w,
                     equipped_badge_ids=equipped_badge_ids,
                     benefit_marks=benefit_marks,
+                    core_badge_level=core_badge_level,
+                    turn_trackers=turn_trackers,
+                    turn_number=turn_number,
+                    player_hp=player_hp,
+                    enemy_hp=enemy_hp,
                 )
                 if result is None:
                     continue
@@ -280,6 +384,11 @@ class ScoringEngine:
         weather: WeatherModifiers,
         equipped_badge_ids: Tuple[int, ...],
         benefit_marks: int,
+        core_badge_level: int = 3,
+        turn_trackers: Optional[TurnTrackers] = None,
+        turn_number: int = 1,
+        player_hp: Optional[int] = None,
+        enemy_hp: Optional[int] = None,
     ) -> Optional[Tuple[int, Tuple[str, ...]]]:
         """Handle standard scoring PLUS special legality rules:
         - 丰饶·IV single die extra pips
@@ -305,6 +414,12 @@ class ScoringEngine:
             core_badge=core_badge,
             elixir_pip=elixir_pip,
             equipped_badge_ids=equipped_badge_ids,
+            core_badge_level=core_badge_level,
+            turn_trackers=turn_trackers,
+            benefit_marks=benefit_marks,
+            turn_number=turn_number,
+            player_hp=player_hp,
+            enemy_hp=enemy_hp,
         )
 
         # 星痕方块 (80893014) rolling 1 -> wildcard as any pip 1..6 (pick highest-scoring substitution!)
@@ -318,6 +433,12 @@ class ScoringEngine:
                     core_badge=core_badge,
                     elixir_pip=elixir_pip,
                     equipped_badge_ids=equipped_badge_ids,
+                    core_badge_level=core_badge_level,
+                    turn_trackers=turn_trackers,
+                    benefit_marks=benefit_marks,
+                    turn_number=turn_number,
+                    player_hp=player_hp,
+                    enemy_hp=enemy_hp,
                 )
                 if cand is not None and (best is None or cand[0] > best[0]):
                     best = (cand[0], tuple(f"星痕->{sub_pip}:{lbl}" if k == 0 else lbl for k, lbl in enumerate(cand[1])))

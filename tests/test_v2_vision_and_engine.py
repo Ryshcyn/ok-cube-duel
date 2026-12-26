@@ -142,14 +142,16 @@ class TestV2EngineUpgrades(unittest.TestCase):
         self.assertEqual(singles[0].die_indices, (1,))
         self.assertEqual(singles[0].gain_score, 300)
 
-        # 灵药徽记: 青金·一(80893005) on elixir_pip=4 gives 4*20=80 bonus
+        # 灵药徽记: 青金·一(80893005) on elixir_pip=4 gives 4*20=80 bonus; L1=75+80=155, L3=100+80=180
         dice_e = [RolledDie(index=0, pip=4, center=(0.45, 0.45), dice_id=80893005)]
-        c_e = self.scoring.enumerate_choices(dice_e, core_badge=CoreBadgeArchetype.ELIXIR, elixir_pip=4)
-        # 灵药点 direct damage equivalent (85) + 青金方块 bonus (80) = 165
-        self.assertEqual(c_e[0].gain_score, 165)
+        c_e1 = self.scoring.enumerate_choices(dice_e, core_badge=CoreBadgeArchetype.ELIXIR, elixir_pip=4, core_badge_level=1)
+        self.assertEqual(c_e1[0].gain_score, 155)
+        c_e3 = self.scoring.enumerate_choices(dice_e, core_badge=CoreBadgeArchetype.ELIXIR, elixir_pip=4, core_badge_level=3)
+        self.assertEqual(c_e3[0].gain_score, 180)
 
     def test_anti_single_1_spam_prefers_pair4_under_resonance(self):
-        # Under 聚响徽记, [1, 2, 3, 4, 4, 6] MUST take 对子4 (+200) instead of bare 单1 (+100)!
+        # Legacy heuristic prefers pair-4 directly; exact DP under RESONANCE L3 prefers taking (1,) to roll
+        # 5 dice at 0% bust (+58 pts higher exact EV: 756.7 vs 698.3), while under FATE taking triple-6 beats single-1!
         dice = [
             RolledDie(index=i, pip=p, center=(0.30 + i * 0.06, 0.45))
             for i, p in enumerate([1, 2, 3, 4, 4, 6])
@@ -162,10 +164,28 @@ class TestV2EngineUpgrades(unittest.TestCase):
             active_dice=dice,
             core_badge=CoreBadgeArchetype.RESONANCE,
         )
-        dec = self.solver.decide(state)
-        self.assertNotEqual(dec.select_indices, (0,))
-        self.assertIn(3, dec.select_indices)
-        self.assertIn(4, dec.select_indices)
+        legacy_solver = BattleSolver(self.scoring, risk_profile="balanced", use_dp=False)
+        dec_legacy = legacy_solver.decide(state)
+        self.assertNotEqual(dec_legacy.select_indices, (0,))
+        self.assertIn(3, dec_legacy.select_indices)
+        self.assertIn(4, dec_legacy.select_indices)
+
+        # Under FATE with [1, 2, 3, 6, 6, 6], DP MUST take triple-6 (+600) or 1+triple-6 (+700), not bare single 1!
+        dice_fate = [
+            RolledDie(index=i, pip=p, center=(0.30 + i * 0.06, 0.45))
+            for i, p in enumerate([1, 2, 3, 6, 6, 6])
+        ]
+        state_fate = BattleState(
+            phase=BattlePhase.PLAYER_SELECT,
+            player_hp=2000,
+            enemy_hp=2000,
+            turn_score=0,
+            active_dice=dice_fate,
+            core_badge=CoreBadgeArchetype.FATE,
+        )
+        dec_dp = self.solver.decide(state_fate)
+        self.assertNotEqual(dec_dp.select_indices, (0,))
+        self.assertTrue({3, 4, 5}.issubset(set(dec_dp.select_indices)))
 
     def test_dance_and_sleepless_early_settle_rules(self):
         # 共舞徽记: [2, 3, 4, 6, 6] -> only valid combo is 顺子2-4 (+200), leaving [6, 6] (2 dice, 400pts) -> SETTLE!
