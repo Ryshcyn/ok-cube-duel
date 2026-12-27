@@ -541,7 +541,10 @@ class BattleRecognizer:
         return BattlePhase.OUT_OF_BATTLE
 
     def detect_pips_from_frame(
-        self, frame: np.ndarray, equipped_dice_pool: Tuple[int, ...] = ()
+        self,
+        frame: np.ndarray,
+        equipped_dice_pool: Tuple[int, ...] = (),
+        include_dice_id: bool = True,
     ) -> List[RolledDie]:
         """Detect horizontal diamond pip badges (1..6) in BattleRegions.PIP_BAND."""
         if frame is None or not self._pip_templates:
@@ -607,7 +610,7 @@ class BattleRecognizer:
             centers.append((round(cx_norm, 4), BattleRegions.DICE_ROW_Y))
 
         matched_ids: List[Optional[int]] = [None] * len(centers)
-        if self._icon_matcher.loaded:
+        if include_dice_id and self._icon_matcher.loaded:
             if equipped_dice_pool:
                 matched_ids = self._icon_matcher.match_battle_3d_dice_pool(frame, centers, tuple(equipped_dice_pool))
             else:
@@ -616,6 +619,17 @@ class BattleRecognizer:
             dg_idx = self._detect_dark_gold_die_index(frame, centers)
             if dg_idx is not None:
                 matched_ids[dg_idx] = 80893009
+            # Direct visual detector for 变彩方块 (80893020): unique simultaneous vivid red + cyan-blue swirl marbling
+            # (prevents red-dominant top face of 变彩方块 from being misclassified as 橙红方块!)
+            if not equipped_dice_pool or any(did in (80893020, 80893023) for did in equipped_dice_pool):
+                preferred_iri = 80893023 if (80893023 in equipped_dice_pool and 80893020 not in equipped_dice_pool) else 80893020
+                for idx in range(len(centers)):
+                    if (
+                        not selected_flags[idx]
+                        and matched_ids[idx] not in (80893009, 80893011, 80893020, 80893023)
+                        and self._is_iridescent_die(frame, centers[idx])
+                    ):
+                        matched_ids[idx] = preferred_iri
 
         dice: List[RolledDie] = [
             RolledDie(
@@ -624,7 +638,7 @@ class BattleRecognizer:
                 center=centers[idx],
                 selected=selected_flags[idx],
                 dice_id=matched_ids[idx],
-                debuffed=self._is_die_debuffed(frame, centers[idx]),
+                debuffed=self._is_die_debuffed(frame, centers[idx]) if include_dice_id else False,
             )
             for idx in range(len(centers))
         ]
@@ -680,6 +694,25 @@ class BattleRecognizer:
                 best_score = sc
                 best_idx = idx
         return best_idx
+
+    @staticmethod
+    def _is_iridescent_die(frame: np.ndarray, center: Tuple[float, float]) -> bool:
+        """Detect 变彩方块 (80893020/80893023) via its unique simultaneous vivid red + cyan-blue marbling."""
+        cx, cy = center
+        body = _crop_norm(
+            frame,
+            (max(0.0, cx - 0.021), max(0.0, cy - 0.034), min(1.0, cx + 0.021), min(1.0, cy + 0.034)),
+        )
+        if body.size == 0 or body.ndim != 3:
+            return False
+        p = body.astype(np.int16)
+        b, g, r = p[:, :, 0], p[:, :, 1], p[:, :, 2]
+        sat_red = float(np.mean((r > 130) & (r - g > 40) & (r - b > 35)))
+        sat_cyan = float(np.mean((b > 110) & (g > 105) & (b - r > 20)))
+        if sat_red < 0.08 or sat_cyan < 0.015:
+            return False
+        rb = r - b
+        return float(np.percentile(rb, 5)) <= -12.0 and float(np.percentile(rb, 95)) >= 80.0
 
     @staticmethod
     def _is_badge_highlighted(patch: np.ndarray) -> bool:
@@ -797,6 +830,7 @@ class BattleRecognizer:
         remaining_dice_pool: Tuple[int, ...] = (),
         turn_trackers=None,
         phase: Optional[BattlePhase] = None,
+        read_settle_mod: bool = True,
     ) -> BattleState:
         if phase is None:
             phase = self.detect_phase(task)
@@ -834,7 +868,8 @@ class BattleRecognizer:
         if phase == BattlePhase.PLAYER_SELECT:
             score_val = self.read_turn_score(task)
             state.turn_score = score_val if score_val is not None else 0
-            state.settle_mod_pct = self.read_settle_modifier_pct(task)
+            if read_settle_mod:
+                state.settle_mod_pct = self.read_settle_modifier_pct(task)
             no_combo = _ocr_text(task, BattleRegions.NO_COMBO_HINT)
             state.has_no_combo_hint = "未选中" in no_combo
 

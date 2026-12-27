@@ -138,9 +138,12 @@ def parse_weather(name_text: str, desc_text: str = "") -> WeatherModifiers:
     if ("同点" in d and "对子" in d and "自身受到" in d and "伤害" in d):
         avoid_pair_triple_damage = True
 
-    # Extract concise display name if name_text was noisy
+    # Extract concise display name if name_text has leading/trailing OCR noise (e.g. "44衡平·IV" -> "衡平·IV")
     display_name = raw_name
-    if not display_name and d:
+    m_name = re.search(r"(衡平|倾覆|律令|焚燃|丰饶)[·・.]?[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩIVX\d]+", raw_name or "")
+    if m_name:
+        display_name = m_name.group(0)
+    elif not display_name and d:
         m = re.search(r"(衡平|倾覆|律令|焚燃|丰饶)[·・.]?[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩIVX\d]+", d)
         if m:
             display_name = m.group(0)

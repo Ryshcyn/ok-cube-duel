@@ -328,9 +328,10 @@ class TestV122Bugfixes(unittest.TestCase):
             _k(BattleRegions.NO_COMBO_HINT): "当前未选中任何得分组合",  # stale fading toast!
         }
 
-        call_n = {"i": 0}
-        def _fake_detect(frame, equipped_dice_pool=()):
+        call_n = {"i": 0, "id_flags": []}
+        def _fake_detect(frame, equipped_dice_pool=(), include_dice_id=True):
             call_n["i"] += 1
+            call_n["id_flags"].append(include_dice_id)
             if call_n["i"] == 1:
                 return single_die_unhl
             # After clicking the middle die, score rises 675 -> 750 and die highlights!
@@ -346,6 +347,8 @@ class TestV122Bugfixes(unittest.TestCase):
         self.assertEqual(task.clicks[-1], BattleRegions.REROLL_CLICK)
         # First click targeted exact 3D die center (0.5005 rounded to 3 decimals by fake click_relative -> 0.5, 0.462)
         self.assertEqual(task.clicks[0], (0.5, 0.462))
+        # Verification ran ONLY once (no duplicate final scan!) and skipped DiceNet 3D CNN (include_dice_id=False)!
+        self.assertEqual(call_n["id_flags"], [True, False])
 
     def test_retry_shifts_y_coordinates_and_safety_gate_blocks_empty_settle(self):
         task = CubeDuelBattleTask()
