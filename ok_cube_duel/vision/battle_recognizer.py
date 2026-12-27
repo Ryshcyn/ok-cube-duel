@@ -48,6 +48,14 @@ def _crop_norm(frame: np.ndarray, rect: Rect) -> np.ndarray:
     return frame[y1:y2, x1:x2]
 
 
+def _badge_red_ratio(red: np.ndarray) -> float:
+    """Ignore warm wood grain outside the diamond while keeping the full patch as denominator."""
+    h, w = red.shape
+    y, x = np.ogrid[:h, :w]
+    diamond = np.abs(y - h // 2) + np.abs(x - w // 2) <= min(h, w) // 2
+    return float(np.mean(red & diamond))
+
+
 def _to_gray(img: np.ndarray) -> np.ndarray:
     if img.ndim == 2:
         return img.astype(np.float32)
@@ -257,7 +265,7 @@ class BattleRecognizer:
             p = patch.astype(np.int16)
             b, g, r = p[:, :, 0], p[:, :, 1], p[:, :, 2]
             cyan_green = float(np.mean((g > 150) & (g - r > 35)))
-            coral_red = float(np.mean((r > 160) & (r - g > 55) & (r - b > 45)))
+            coral_red = _badge_red_ratio((r > 160) & (r - g > 55) & (r - b > 45))
             if coral_red > 0.08 and cyan_green < 0.04:
                 return True
         return False
@@ -626,7 +634,7 @@ class BattleRecognizer:
                 for idx in range(len(centers)):
                     if (
                         not selected_flags[idx]
-                        and matched_ids[idx] not in (80893009, 80893011, 80893020, 80893023)
+                        and matched_ids[idx] not in (80893009, 80893014, 80893020, 80893023)
                         and self._is_iridescent_die(frame, centers[idx])
                     ):
                         matched_ids[idx] = preferred_iri
@@ -724,7 +732,7 @@ class BattleRecognizer:
         cyan_green = float(np.mean((g > 140) & (g - r > 30)))
         # HDR / washed-out WGC fallback: bright cyan border where g still leads r noticeably
         cyan_hdr = float(np.mean((g > 155) & (g - r > 18) & (b > 120)))
-        coral_red = float(np.mean((r > 155) & (r - g > 50) & (r - b > 40)))
+        coral_red = _badge_red_ratio((r > 155) & (r - g > 50) & (r - b > 40))
         return cyan_green > 0.055 or cyan_hdr > 0.11 or coral_red > 0.075
 
     @staticmethod
@@ -732,9 +740,10 @@ class BattleRecognizer:
         """Detect the vivid green glowing ring directly underneath a selected 3D die (resilient to HDR/WGC color shift)."""
         if frame is None or frame.ndim != 3:
             return False
+        # Sample strictly the glowing arc between the die bottom (~0.502) and its pip badge so unselected green dice never trigger.
         ring = _crop_norm(
             frame,
-            (max(0.0, cx_norm - 0.024), 0.495, min(1.0, cx_norm + 0.024), 0.525),
+            (max(0.0, cx_norm - 0.024), 0.504, min(1.0, cx_norm + 0.024), 0.516),
         )
         if ring.size == 0 or ring.ndim != 3:
             return False

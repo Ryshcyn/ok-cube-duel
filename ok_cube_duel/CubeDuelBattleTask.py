@@ -1,5 +1,6 @@
 """OK-WW TriggerTask: Automatic combat takeover for FateDice (方块对决·命运博弈)."""
 from collections import Counter
+from dataclasses import replace
 import json
 import time
 from pathlib import Path
@@ -619,6 +620,19 @@ class CubeDuelBattleTask(TriggerTask):
 
         solver = self._get_solver()
         decision = solver.decide(state)
+        # If the exact planned selection contains a pip-1 die labeled as 星痕方块 (80893014) and the game marks it red
+        # (e.g. wildcard already spent or mislabeled normal 1), re-solve treating those dice as ordinary 1s.
+        selected_stars = {d.index for d in state.active_dice if d.selected and d.pip == 1 and d.dice_id == 80893014}
+        if (
+            selected_stars
+            and {d.index for d in state.active_dice if d.selected} == set(decision.select_indices)
+            and self._recognizer.has_red_invalid_selection(getattr(self, "frame", None), state.active_dice)
+        ):
+            plain_dice = [replace(d, dice_id=None) if d.index in selected_stars else d for d in state.active_dice]
+            alternative = solver.decide(replace(state, active_dice=plain_dice))
+            if alternative.select_indices and set(alternative.select_indices) != set(decision.select_indices):
+                self.log_info("星痕组合显示红框，本次按普通 1 点重新选骰")
+                decision = alternative
         self.info_set("当前决策", decision.reason)
 
         if decision.action == ActionType.ROLL:
