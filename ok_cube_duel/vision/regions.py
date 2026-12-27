@@ -43,6 +43,11 @@ class BattleRegions:
         (0.0760, 0.879, 0.1020, 0.927),
         (0.1012, 0.879, 0.1272, 0.927),
     )
+    # Non-overlapping click centers for 2-slot probing: 10px inside 2-slot hexes & 10px OUTSIDE 1-slot Center [0.0886, 0.1146]
+    PLAYER_BADGE_2SLOT_SAFE_CLICKS: Tuple[Point, ...] = (
+        (0.0835, 0.9030),
+        (0.1197, 0.9030),
+    )
 
     # Bottom-right circular action buttons
     ROLL_BTN: Rect = (0.77, 0.78, 0.88, 0.91)
@@ -53,6 +58,8 @@ class BattleRegions:
 
     SETTLE_BTN: Rect = (0.77, 0.78, 0.88, 0.91)
     SETTLE_CLICK: Point = (0.82, 0.84)
+    # Top-right percentage pill on the 结算 button (e.g. "-30%", "-20%", "+10%")
+    SETTLE_MOD_BADGE: Rect = (0.790, 0.770, 0.880, 0.842)
 
     # Victory / Defeat settlement screens
     VICTORY_BANNER: Rect = (0.25, 0.40, 0.65, 0.71)

@@ -408,9 +408,9 @@ class BattleRecognizer:
                 if not _ocr_text(task, BattleRegions.HUD_TOOLTIP_TITLE_ROI).replace(" ", ""):
                     break
 
-        def _probe_collectible_slot(roi: Rect) -> bool:
+        def _probe_collectible_slot(roi: Rect, click_center: Optional[Tuple[float, float]] = None) -> bool:
             """Click one fixed hex center; if a tooltip opens, match & record it and close cleanly."""
-            center = (round((roi[0] + roi[2]) * 0.5, 4), round((roi[1] + roi[3]) * 0.5, 4))
+            center = click_center or (round((roi[0] + roi[2]) * 0.5, 4), round((roi[1] + roi[3]) * 0.5, 4))
             actuator.click_norm(task, center, after_sleep=0.30)
             actuator.refresh_frame(task)
             b_title = _ocr_text(task, BattleRegions.HUD_TOOLTIP_TITLE_ROI).replace(" ", "")
@@ -463,10 +463,11 @@ class BattleRecognizer:
         hit_center = _probe_collectible_slot(slot_center)
         hit_right = _probe_collectible_slot(slot_right)
 
-        # 3. If Center was empty (or fewer than 2 hits), also probe the 2 fixed 2-slot centered hexes
+        # 3. If Center was empty (or fewer than 2 hits), probe the 2-slot hexes using safe non-overlapping
+        # click points that sit 10px OUTSIDE the 1-slot Center hex so a single collectible is never clicked 3 times!
         if not hit_center or (len(found_badges) < 2 and not (hit_left and hit_right)):
-            for roi2 in BattleRegions.PLAYER_BADGE_ROIS_2:
-                _probe_collectible_slot(roi2)
+            for roi2, safe_pt in zip(BattleRegions.PLAYER_BADGE_ROIS_2, BattleRegions.PLAYER_BADGE_2SLOT_SAFE_CLICKS):
+                _probe_collectible_slot(roi2, click_center=safe_pt)
 
         return detected_cb, cb_level, tuple(found_badges)
 
@@ -601,7 +602,8 @@ class BattleRecognizer:
                 max(0, int(cx_local - rad)) : min(band.shape[1], int(cx_local + rad)),
             ]
             pips.append(pip_val)
-            selected_flags.append(self._is_badge_highlighted(patch))
+            is_hl = self._is_badge_highlighted(patch) or self._is_die_ring_highlighted(frame, cx_norm)
+            selected_flags.append(is_hl)
             centers.append((round(cx_norm, 4), BattleRegions.DICE_ROW_Y))
 
         matched_ids: List[Optional[int]] = [None] * len(centers)
@@ -686,9 +688,43 @@ class BattleRecognizer:
             return False
         p = patch.astype(np.int16)
         b, g, r = p[:, :, 0], p[:, :, 1], p[:, :, 2]
-        cyan_green = float(np.mean((g > 150) & (g - r > 35)))
-        coral_red = float(np.mean((r > 160) & (r - g > 55) & (r - b > 45)))
-        return cyan_green > 0.06 or coral_red > 0.08
+        cyan_green = float(np.mean((g > 140) & (g - r > 30)))
+        # HDR / washed-out WGC fallback: bright cyan border where g still leads r noticeably
+        cyan_hdr = float(np.mean((g > 155) & (g - r > 18) & (b > 120)))
+        coral_red = float(np.mean((r > 155) & (r - g > 50) & (r - b > 40)))
+        return cyan_green > 0.055 or cyan_hdr > 0.11 or coral_red > 0.075
+
+    @staticmethod
+    def _is_die_ring_highlighted(frame: np.ndarray, cx_norm: float) -> bool:
+        """Detect the vivid green glowing ring directly underneath a selected 3D die (resilient to HDR/WGC color shift)."""
+        if frame is None or frame.ndim != 3:
+            return False
+        ring = _crop_norm(
+            frame,
+            (max(0.0, cx_norm - 0.024), 0.495, min(1.0, cx_norm + 0.024), 0.525),
+        )
+        if ring.size == 0 or ring.ndim != 3:
+            return False
+        p = ring.astype(np.int16)
+        b, g, r = p[:, :, 0], p[:, :, 1], p[:, :, 2]
+        ring_g = float(np.mean((g > 110) & (g - r >= 22) & (g >= b)))
+        ring_hdr = float(np.mean((g > 130) & (g - r >= 14)))
+        return ring_g >= 0.09 or ring_hdr >= 0.12
+
+    def read_settle_modifier_pct(self, task) -> Optional[float]:
+        """Read the live settle-time percentage pill on the top-right of the 结算 button (e.g. '-30%', '-20%', '+10%')."""
+        txt = _ocr_text(task, BattleRegions.SETTLE_MOD_BADGE)
+        if not txt:
+            return None
+        cleaned = txt.replace(" ", "").replace("－", "-").replace("—", "-").replace("＋", "+")
+        m = re.search(r"([+-])\s*(\d{1,3})\s*%", cleaned)
+        if not m:
+            return None
+        sign = -1.0 if m.group(1) == "-" else 1.0
+        val = int(m.group(2))
+        if val <= 0 or val > 200:
+            return None
+        return sign * (val / 100.0)
 
     def detect_pips_via_ocr(self, task) -> List[RolledDie]:
         """Fallback pip detector using OK-WW OCR boxes inside PIP_BAND."""
@@ -798,6 +834,7 @@ class BattleRecognizer:
         if phase == BattlePhase.PLAYER_SELECT:
             score_val = self.read_turn_score(task)
             state.turn_score = score_val if score_val is not None else 0
+            state.settle_mod_pct = self.read_settle_modifier_pct(task)
             no_combo = _ocr_text(task, BattleRegions.NO_COMBO_HINT)
             state.has_no_combo_hint = "未选中" in no_combo
 

@@ -7,7 +7,7 @@ from pathlib import Path
 from ok import TriggerTask
 
 try:
-    from .engine.battle_solver import BattleSolver
+    from .engine.battle_solver import BattleSolver, compute_net_settle_multiplier
     from .engine.models import (
         ARCHETYPE_BY_NAME,
         ActionType,
@@ -24,7 +24,7 @@ try:
     from .vision.regions import BattleRegions
     from .plugin_updater import install_updater_ui
 except ImportError:
-    from engine.battle_solver import BattleSolver
+    from engine.battle_solver import BattleSolver, compute_net_settle_multiplier
     from engine.models import (
         ARCHETYPE_BY_NAME,
         ActionType,
@@ -117,6 +117,8 @@ class CubeDuelBattleTask(TriggerTask):
         self._prev_turn_enemy_hp = None
         self._pending_board_sig = None
         self._turn_elixir_pip = None
+        self._turn_banked_score: int = 0
+        self._joined_mid_turn: bool = False
 
     def _reset_battle_session_state(self) -> None:
         self._weather = WeatherModifiers()
@@ -139,6 +141,8 @@ class CubeDuelBattleTask(TriggerTask):
         self._prev_turn_enemy_hp = None
         self._pending_board_sig = None
         self._turn_elixir_pip = None
+        self._turn_banked_score = 0
+        self._joined_mid_turn = False
 
     def enable(self):
         """Reset transient state on re-enable so mid-battle toggle immediately resumes & inspects HUD/weather."""
@@ -232,6 +236,15 @@ class CubeDuelBattleTask(TriggerTask):
             flags.append("避开同点/对子自伤")
         if w.require_hot_dice_to_kill:
             flags.append("需连击斩杀")
+        if w.early_turns_penalty:
+            pct = int(round((w.early_turns_penalty_pct or 0.30) * 100))
+            flags.append(f"前两回合结算-{pct}%")
+        if w.odd_turn_penalty:
+            pct = int(round((w.odd_turn_penalty_pct or 0.15) * 100))
+            flags.append(f"奇数回合结算-{pct}%")
+        if w.no_hot_dice_penalty_pct > 0.0:
+            pct = int(round(w.no_hot_dice_penalty_pct * 100))
+            flags.append(f"未连击结算-{pct}%")
         desc = "、".join(flags) if flags else "无特殊选骰限制"
         label = w.name or "已识别"
         self.log_info(f"[{source}] 特殊效果: {label} ({desc})")
@@ -276,6 +289,7 @@ class CubeDuelBattleTask(TriggerTask):
             self._in_battle = True
             self._reset_battle_session_state()
             self._load_last_loadout()
+            self._joined_mid_turn = (phase == BattlePhase.PLAYER_SELECT)
             self._actuator.reset_watchdog()
             self.log_info(
                 f"检测到进入方块对决战斗 (phase={phase.value}, 初始徽记={CORE_BADGE_CN.get(self._get_core_badge(), self._get_core_badge().value)})，开始自动托管"
@@ -496,6 +510,37 @@ class CubeDuelBattleTask(TriggerTask):
             self._actuator.reset_watchdog()
             return False
 
+        # Prevent turn_score double-counting when dice are already selected on screen (e.g. after an aborted tick):
+        # FateDice UI's 本回合得分 immediately includes currently-selected dice, whereas BattleSolver adds gain_score on top!
+        raw_ui_turn_score = state.turn_score
+        if state.phase == BattlePhase.PLAYER_SELECT and state.turn_score > 0 and state.active_dice:
+            sel_pips = tuple(d.pip for d in state.active_dice if d.selected)
+            if sel_pips:
+                sel_eval = self._scoring.score_exact_subset(
+                    sel_pips,
+                    core_badge=state.core_badge,
+                    elixir_pip=state.elixir_pip,
+                    equipped_badge_ids=state.equipped_badge_ids,
+                    core_badge_level=state.core_badge_level,
+                    turn_trackers=state.turn_trackers,
+                    benefit_marks=state.benefit_marks,
+                    turn_number=state.turn_number,
+                    player_hp=state.player_hp,
+                    enemy_hp=state.enemy_hp,
+                )
+                if sel_eval is not None:
+                    state.turn_score = max(0, state.turn_score - sel_eval[0])
+                elif not self._joined_mid_turn:
+                    state.turn_score = min(state.turn_score, self._turn_banked_score)
+            elif (
+                not self._joined_mid_turn
+                and self._turn_trackers.select_count == 0
+                and not self._hot_dice_triggered
+                and self._turn_banked_score == 0
+            ):
+                # First roll of turn before any reroll: banked score is guaranteed 0, so non-zero UI score means dice are already selected!
+                state.turn_score = 0
+
         solver = self._get_solver()
         decision = solver.decide(state)
         self.info_set("当前决策", decision.reason)
@@ -503,6 +548,8 @@ class CubeDuelBattleTask(TriggerTask):
         if decision.action == ActionType.ROLL:
             self._no_combo_since = 0.0
             self._hot_dice_triggered = False
+            self._turn_banked_score = 0
+            self._joined_mid_turn = False
             # B7 fix: increment turn_number when starting a new turn (covers both settled AND busted previous turns!)
             if self._has_rolled_in_battle and self._last_phase != BattlePhase.PLAYER_ROLL:
                 self._turn_number += 1
@@ -551,7 +598,7 @@ class CubeDuelBattleTask(TriggerTask):
             )
             if decision.alternatives_summary:
                 self.log_info(f"[方案对比] {decision.alternatives_summary}")
-            self._execute_select_and_act(state, decision)
+            self._execute_select_and_act(state, decision, raw_ui_turn_score=raw_ui_turn_score)
             self._pending_board_sig = None
             self._last_action_ts = time.monotonic()
             self._last_phase = phase
@@ -681,17 +728,36 @@ class CubeDuelBattleTask(TriggerTask):
             self._actuator.click_norm(self, d.center, after_sleep=0.22)
         return False
 
-    def _execute_select_and_act(self, state, decision) -> bool:
+    def _execute_select_and_act(self, state, decision, raw_ui_turn_score: int = None) -> bool:
         """Click only the delta dice needed to match `decision.select_indices`, then verify & act.
         Returns True if a valid REROLL/SETTLE action was executed, False if rejected/invalid.
         """
         target_set = set(decision.select_indices)
         current_selected = {d.index for d in state.active_dice if d.selected}
+        pre_click_score = state.turn_score if raw_ui_turn_score is None else raw_ui_turn_score
 
         # Toggle off wrongly selected dice first, then toggle on missing target dice
         to_unselect = sorted(current_selected - target_set)
         to_select = sorted(target_set - current_selected)
         click_indices = to_unselect + to_select
+
+        # Color/HDR blind-spot guard: if visual highlight saw 0 dice selected yet UI 本回合得分 ALREADY matches
+        # our exact expected_turn_score (and no invalid warning/red border), dice are already selected — do NOT toggle them off!
+        score_already_confirmed = False
+        if (
+            click_indices
+            and not current_selected
+            and pre_click_score > state.turn_score
+            and decision.expected_turn_score > 0
+            and abs(pre_click_score - decision.expected_turn_score) <= 5
+            and not state.has_no_combo_hint
+            and not self._recognizer.has_red_invalid_selection(getattr(self, "frame", None), state.active_dice)
+        ):
+            score_already_confirmed = True
+            click_indices = []
+            self.log_info(
+                f"[选骰得分闭环确认] UI本回合得分已为 {pre_click_score} (匹配目标 {decision.expected_turn_score})，跳过重复点击避免反选"
+            )
 
         if click_indices:
             centers = [state.active_dice[i].center for i in click_indices if i < len(state.active_dice)]
@@ -702,6 +768,7 @@ class CubeDuelBattleTask(TriggerTask):
             # Closed-loop selection verification on real frames:
             # Never blindly click REROLL (especially planned Hot Dice!) if cloud lag dropped a die click!
             if getattr(self, "frame", None) is not None and len(state.active_dice) > 0:
+                score_verified = False
                 for retry in range(2):
                     post_dice = self._recognizer.detect_pips_from_frame(self.frame)
                     if len(post_dice) != len(state.active_dice):
@@ -709,6 +776,24 @@ class CubeDuelBattleTask(TriggerTask):
                     actual_sel = {d.index for d in post_dice if d.selected}
                     if actual_sel == target_set:
                         break
+                    # HDR/WGC color-shift fallback: if visual highlight reads [] (0 dice) yet UI 本回合得分
+                    # cleanly jumped to match expected_turn_score with no red-invalid border, trust the score!
+                    if not actual_sel and decision.expected_turn_score > 0:
+                        cur_score = self._recognizer.read_turn_score(self)
+                        cur_hint = _ocr_text(self, BattleRegions.NO_COMBO_HINT)
+                        cur_red = self._recognizer.has_red_invalid_selection(self.frame, state.active_dice)
+                        if (
+                            cur_score is not None
+                            and cur_score > state.turn_score
+                            and abs(cur_score - decision.expected_turn_score) <= 5
+                            and not cur_red
+                            and "未选中" not in cur_hint
+                        ):
+                            score_verified = True
+                            self.log_info(
+                                f"[选骰得分闭环确认] 高亮检测为空但实测得分={cur_score} 精确匹配目标 {decision.expected_turn_score}，确认选骰完成"
+                            )
+                            break
                     missing = sorted(target_set - actual_sel)
                     extra = sorted(actual_sel - target_set)
                     fix_idxs = extra + missing
@@ -724,14 +809,28 @@ class CubeDuelBattleTask(TriggerTask):
 
                 # Final safety gate: if planned Hot Dice (all dice) or any REROLL still missed a die,
                 # abort this tick so next frame re-decides with exact remaining dice (e.g. SETTLE 1773 instead of 1-die bust!)
-                final_dice = self._recognizer.detect_pips_from_frame(self.frame)
-                if len(final_dice) == len(state.active_dice):
-                    final_sel = {d.index for d in final_dice if d.selected}
-                    if final_sel != target_set and decision.action == ActionType.REROLL:
-                        self.log_info(
-                            f"[选骰安全拦截] 补点后实际选中={sorted(final_sel)} 仍与目标={sorted(target_set)} 不一致，禁止盲目重投，等待下一帧重算"
-                        )
-                        return False
+                if not score_verified:
+                    final_dice = self._recognizer.detect_pips_from_frame(self.frame)
+                    if len(final_dice) == len(state.active_dice):
+                        final_sel = {d.index for d in final_dice if d.selected}
+                        if final_sel != target_set and decision.action == ActionType.REROLL:
+                            # Final score check before intercepting (handles HDR/color shift on last retry)
+                            cur_score = self._recognizer.read_turn_score(self)
+                            cur_hint = _ocr_text(self, BattleRegions.NO_COMBO_HINT)
+                            cur_red = self._recognizer.has_red_invalid_selection(self.frame, state.active_dice)
+                            if not (
+                                not final_sel
+                                and cur_score is not None
+                                and cur_score > state.turn_score
+                                and decision.expected_turn_score > 0
+                                and abs(cur_score - decision.expected_turn_score) <= 5
+                                and not cur_red
+                                and "未选中" not in cur_hint
+                            ):
+                                self.log_info(
+                                    f"[选骰安全拦截] 补点后实际选中={sorted(final_sel)} 仍与目标={sorted(target_set)} 不一致，禁止盲目重投，等待下一帧重算"
+                                )
+                                return False
 
         # Closed-loop check: re-read live turn_score via dedicated 0-9 DigitRecognizer AND invalid-combo warning
         digit_score = None
@@ -780,17 +879,32 @@ class CubeDuelBattleTask(TriggerTask):
         damage_cap_blocked = (
             self._weather.damage_cap_active and state.enemy_hp is not None and state.enemy_hp > 1600
         )
+        settle_mult = compute_net_settle_multiplier(
+            weather=self._weather,
+            equipped_badge_ids=state.equipped_badge_ids,
+            turn_number=state.turn_number,
+            hot_dice_triggered=self._hot_dice_triggered,
+            player_hp=state.player_hp,
+            enemy_hp=state.enemy_hp,
+            settle_mod_pct=state.settle_mod_pct,
+        )
+        effective_live_score = int(round(live_score * settle_mult)) if live_score is not None else None
         if (
             (not has_invalid_warning)
             and (not score_unchanged_after_new_pick)
             and (not hot_kill_blocked)
             and (not damage_cap_blocked)
-            and live_score is not None
+            and effective_live_score is not None
             and state.enemy_hp is not None
-            and live_score >= state.enemy_hp
+            and effective_live_score >= state.enemy_hp
         ):
             action = ActionType.SETTLE
-            self.log_info(f"实测本回合得分 {live_score} >= 敌方HP {state.enemy_hp}，触发斩杀结算")
+            if abs(settle_mult - 1.0) >= 0.01:
+                self.log_info(
+                    f"实测本回合得分 {live_score} (结算倍率 {settle_mult:.0%} -> 实际伤害 {effective_live_score}) >= 敌方HP {state.enemy_hp}，触发斩杀结算"
+                )
+            else:
+                self.log_info(f"实测本回合得分 {live_score} >= 敌方HP {state.enemy_hp}，触发斩杀结算")
 
         # Self-healing: invalid combos either drop live_score to 0 (first roll), leave banked turn_score
         # unchanged after picking new dice, OR display "当前未选中任何得分组合".
@@ -798,7 +912,10 @@ class CubeDuelBattleTask(TriggerTask):
             (not has_invalid_warning)
             and (not click_indices)
             and bool(target_set)
-            and all(state.active_dice[i].selected for i in target_set if i < len(state.active_dice))
+            and (
+                score_already_confirmed
+                or all(state.active_dice[i].selected for i in target_set if i < len(state.active_dice))
+            )
         )
         if (live_score == 0 and not already_selected_valid) or has_invalid_warning or score_unchanged_after_new_pick:
             if not self._hud_core_badge_confirmed:
@@ -851,12 +968,14 @@ class CubeDuelBattleTask(TriggerTask):
             self.log_info(f"执行结算: {decision.reason} (UI得分={live_score})")
             self._actuator.click_settle(self)
             self._hot_dice_triggered = False
+            self._turn_banked_score = 0
             self._turn_trackers.prev_turn_busted = False
             if state.core_badge == CoreBadgeArchetype.FLAME and state.blazing_state:
                 self._turn_trackers.heat_energy = 0.0
             full_pool = self._session_dice_pool or self._equipped_dice_pool
             self._remaining_dice_pool = list(full_pool) if full_pool else []
         else:
+            self._turn_banked_score = live_score if live_score is not None else decision.expected_turn_score
             if state.core_badge == CoreBadgeArchetype.FLAME and not state.blazing_state:
                 heat_cap = 7 if state.core_badge_level >= 3 else 8
                 self._turn_trackers.heat_energy = min(float(heat_cap), self._turn_trackers.heat_energy + 1.0)
@@ -964,7 +1083,16 @@ class CubeDuelBattleTask(TriggerTask):
                     f"自动纠偏成功！匹配 [{alt_cn}]，新得分={new_score}，执行: {alt_dec.reason}"
                 )
                 action = alt_dec.action
-                if state.enemy_hp is not None and new_score >= state.enemy_hp:
+                rec_mult = compute_net_settle_multiplier(
+                    weather=self._weather,
+                    equipped_badge_ids=state.equipped_badge_ids,
+                    turn_number=state.turn_number,
+                    hot_dice_triggered=self._hot_dice_triggered,
+                    player_hp=state.player_hp,
+                    enemy_hp=state.enemy_hp,
+                    settle_mod_pct=state.settle_mod_pct,
+                )
+                if state.enemy_hp is not None and int(round(new_score * rec_mult)) >= state.enemy_hp:
                     action = ActionType.SETTLE
                 if action == ActionType.SETTLE:
                     self._actuator.click_settle(self)
