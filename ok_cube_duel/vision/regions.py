@@ -19,8 +19,8 @@ class BattleRegions:
     # Enemy top-board turn score banner (appears during enemy turn)
     ENEMY_TURN_SCORE_LABEL: Rect = (0.40, 0.10, 0.60, 0.21)
 
-    # Active dice row & diamond pip badges below each die
-    DICE_ROW_Y: float = 0.45
+    # Active dice row & diamond pip badges below each die (0.462 = exact 3D die center for both 1-die & 6-die layouts)
+    DICE_ROW_Y: float = 0.462
     PIP_BAND: Rect = (0.24, 0.515, 0.76, 0.575)
     KEPT_DICE_STACK: Rect = (0.22, 0.12, 0.28, 0.44)
 

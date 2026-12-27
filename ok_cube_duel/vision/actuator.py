@@ -23,8 +23,11 @@ class UiActuator:
         if callable(fn):
             fn()
 
-    def click_norm(self, task, point: Point, after_sleep: float = 0.25) -> None:
-        task.click_relative(point[0], point[1], after_sleep=after_sleep)
+    def click_norm(self, task, point: Point, after_sleep: float = 0.25, down_time: float = 0.045) -> None:
+        try:
+            task.click_relative(point[0], point[1], after_sleep=after_sleep, down_time=down_time)
+        except TypeError:
+            task.click_relative(point[0], point[1], after_sleep=after_sleep)
         self.refresh_frame(task)
 
     def ensure_speed_2x(self, task, is_speed_2x: Optional[bool]) -> bool:
@@ -58,9 +61,11 @@ class UiActuator:
     def click_weather_icon(self, task) -> None:
         self.click_norm(task, BattleRegions.WEATHER_ICON_CLICK, after_sleep=0.45)
 
-    def select_dice(self, task, centers: Iterable[Point], click_delay: float = 0.18) -> None:
+    def select_dice(
+        self, task, centers: Iterable[Point], click_delay: float = 0.18, down_time: float = 0.05
+    ) -> None:
         for pt in centers:
-            self.click_norm(task, pt, after_sleep=click_delay)
+            self.click_norm(task, pt, after_sleep=click_delay, down_time=down_time)
 
     def reset_watchdog(self) -> None:
         self._last_state_key = ""

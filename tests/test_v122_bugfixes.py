@@ -298,6 +298,91 @@ class TestV122Bugfixes(unittest.TestCase):
         task._ocr_map = {_k(BattleRegions.SETTLE_MOD_BADGE): ""}
         self.assertIsNone(rec.read_settle_modifier_pct(task))
 
+    # --- v1.2.3 PC PostMessage / partial-board turn_score / stale toast / empty-SETTLE fixes ---
+
+    def test_partial_board_mid_turn_never_wipes_banked_turn_score(self):
+        # Reproduce 1-die center [5] with banked 675 even when select_count==0 & _joined_mid_turn==False!
+        task = CubeDuelBattleTask()
+        task.config = dict(task.default_config)
+        task.config["策略风格"] = "激进"
+        task._in_battle = True
+        task._weather_inspected = True
+        task._hud_inspected = True
+        task._hud_core_badge_confirmed = True
+        task._detected_core_badge = CoreBadgeArchetype.DEEP_ROCK
+        task._detected_core_badge_level = 3
+        task._detected_badge_ids = (80895001, 80895027, 80895003)
+        task._joined_mid_turn = False
+        task._turn_banked_score = 0
+        task._pending_board_sig = (5,)
+        task.frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+        single_die_unhl = [RolledDie(0, 5, (0.5005, BattleRegions.DICE_ROW_Y), selected=False, dice_id=80893009)]
+        single_die_hl = [RolledDie(0, 5, (0.5005, BattleRegions.DICE_ROW_Y), selected=True, dice_id=80893009)]
+        task._ocr_map = {
+            _k(BattleRegions.SELECT_PROMPT): "选择需要计分的方块",
+            _k(BattleRegions.SPEED_BTN): "2.0X",
+            _k(BattleRegions.PLAYER_HP): "5750",
+            _k(BattleRegions.ENEMY_HP): "5200",
+            _k(BattleRegions.TURN_SCORE_VALUE): "675",
+            _k(BattleRegions.NO_COMBO_HINT): "当前未选中任何得分组合",  # stale fading toast!
+        }
+
+        call_n = {"i": 0}
+        def _fake_detect(frame, equipped_dice_pool=()):
+            call_n["i"] += 1
+            if call_n["i"] == 1:
+                return single_die_unhl
+            # After clicking the middle die, score rises 675 -> 750 and die highlights!
+            task._ocr_map[_k(BattleRegions.TURN_SCORE_VALUE)] = "750"
+            return single_die_hl
+
+        with patch.object(task._recognizer, "detect_pips_from_frame", side_effect=_fake_detect):
+            self.assertTrue(task.run())
+
+        # Must preserve banked 675 -> 675 + 75 = 750 (NOT wipe to 0 -> 75!)
+        self.assertIn("当前750", task.infos.get("当前决策", ""))
+        # Must NOT be blocked by stale "当前未选中任何得分组合" toast once score rose 675 -> 750!
+        self.assertEqual(task.clicks[-1], BattleRegions.REROLL_CLICK)
+        # First click targeted exact 3D die center (0.5005 rounded to 3 decimals by fake click_relative -> 0.5, 0.462)
+        self.assertEqual(task.clicks[0], (0.5, 0.462))
+
+    def test_retry_shifts_y_coordinates_and_safety_gate_blocks_empty_settle(self):
+        task = CubeDuelBattleTask()
+        task.config = dict(task.default_config)
+        task.frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        unhl = [
+            RolledDie(0, 5, (0.45, BattleRegions.DICE_ROW_Y), selected=False),
+            RolledDie(1, 2, (0.55, BattleRegions.DICE_ROW_Y), selected=False),
+        ]
+        state = BattleState(
+            phase=BattlePhase.PLAYER_SELECT,
+            player_hp=3000,
+            enemy_hp=3000,
+            turn_score=800,
+            active_dice=unhl,
+            core_badge=CoreBadgeArchetype.FATE,
+        )
+        from engine.models import BattleDecision
+        dec_settle = BattleDecision(
+            action=ActionType.SETTLE,
+            select_indices=(0,),
+            expected_turn_score=850,
+            reason="测试结算拦截",
+        )
+        task._ocr_map = {
+            _k(BattleRegions.TURN_SCORE_VALUE): "800",
+            _k(BattleRegions.NO_COMBO_HINT): "",
+        }
+        with patch.object(task._recognizer, "detect_pips_from_frame", return_value=unhl):
+            ok = task._execute_select_and_act(state, dec_settle, raw_ui_turn_score=800)
+
+        # Must intercept empty 0-die SETTLE instead of clicking 结算!
+        self.assertFalse(ok)
+        self.assertNotIn(BattleRegions.SETTLE_CLICK, task.clicks)
+        # Verify initial click + 2 retries shifted Y: 0.462 -> 0.470 -> 0.452
+        self.assertEqual(task.clicks, [(0.45, 0.462), (0.45, 0.470), (0.45, 0.452)])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

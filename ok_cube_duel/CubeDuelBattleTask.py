@@ -289,7 +289,7 @@ class CubeDuelBattleTask(TriggerTask):
             self._in_battle = True
             self._reset_battle_session_state()
             self._load_last_loadout()
-            self._joined_mid_turn = (phase == BattlePhase.PLAYER_SELECT)
+            self._joined_mid_turn = phase in (BattlePhase.PLAYER_SELECT, BattlePhase.ANIMATION_WAIT)
             self._actuator.reset_watchdog()
             self.log_info(
                 f"检测到进入方块对决战斗 (phase={phase.value}, 初始徽记={CORE_BADGE_CN.get(self._get_core_badge(), self._get_core_badge().value)})，开始自动托管"
@@ -534,11 +534,13 @@ class CubeDuelBattleTask(TriggerTask):
                     state.turn_score = min(state.turn_score, self._turn_banked_score)
             elif (
                 not self._joined_mid_turn
+                and len(state.active_dice) >= 6
                 and self._turn_trackers.select_count == 0
                 and not self._hot_dice_triggered
                 and self._turn_banked_score == 0
             ):
-                # First roll of turn before any reroll: banked score is guaranteed 0, so non-zero UI score means dice are already selected!
+                # First roll of turn before any reroll ALWAYS has >=6 dice: banked score is guaranteed 0,
+                # so non-zero UI score on a full 6+ die board means dice are already selected!
                 state.turn_score = 0
 
         solver = self._get_solver()
@@ -780,14 +782,12 @@ class CubeDuelBattleTask(TriggerTask):
                     # cleanly jumped to match expected_turn_score with no red-invalid border, trust the score!
                     if not actual_sel and decision.expected_turn_score > 0:
                         cur_score = self._recognizer.read_turn_score(self)
-                        cur_hint = _ocr_text(self, BattleRegions.NO_COMBO_HINT)
                         cur_red = self._recognizer.has_red_invalid_selection(self.frame, state.active_dice)
                         if (
                             cur_score is not None
                             and cur_score > state.turn_score
                             and abs(cur_score - decision.expected_turn_score) <= 5
                             and not cur_red
-                            and "未选中" not in cur_hint
                         ):
                             score_verified = True
                             self.log_info(
@@ -802,21 +802,30 @@ class CubeDuelBattleTask(TriggerTask):
                     self.log_info(
                         f"[选骰闭环校验] 实际选中={sorted(actual_sel)} != 目标={sorted(target_set)}，第{retry + 1}次补点 {fix_idxs}"
                     )
-                    fix_pts = [state.active_dice[i].center for i in fix_idxs if i < len(state.active_dice)]
-                    self._actuator.select_dice(self, fix_pts, click_delay=0.24)
-                    self.sleep(0.28)
+                    # On PC PostMessage retries, slightly shift Y within the 3D die hitbox (0.470 / 0.452) and use longer hold
+                    retry_y = 0.470 if retry == 0 else 0.452
+                    fix_pts = [
+                        (state.active_dice[i].center[0], retry_y)
+                        for i in fix_idxs
+                        if i < len(state.active_dice)
+                    ]
+                    self._actuator.select_dice(self, fix_pts, click_delay=0.26, down_time=0.065)
+                    self.sleep(0.30)
                     self._actuator.refresh_frame(self)
 
-                # Final safety gate: if planned Hot Dice (all dice) or any REROLL still missed a die,
-                # abort this tick so next frame re-decides with exact remaining dice (e.g. SETTLE 1773 instead of 1-die bust!)
+                # Final safety gate: if planned Hot Dice (all dice), REROLL, or an empty 0-die SETTLE missed dice,
+                # abort this tick so next frame re-decides with exact remaining dice instead of blind REROLL/empty SETTLE!
                 if not score_verified:
                     final_dice = self._recognizer.detect_pips_from_frame(self.frame)
                     if len(final_dice) == len(state.active_dice):
                         final_sel = {d.index for d in final_dice if d.selected}
-                        if final_sel != target_set and decision.action == ActionType.REROLL:
+                        need_gate = (
+                            (final_sel != target_set and decision.action == ActionType.REROLL)
+                            or (not final_sel and bool(target_set) and decision.action == ActionType.SETTLE)
+                        )
+                        if need_gate:
                             # Final score check before intercepting (handles HDR/color shift on last retry)
                             cur_score = self._recognizer.read_turn_score(self)
-                            cur_hint = _ocr_text(self, BattleRegions.NO_COMBO_HINT)
                             cur_red = self._recognizer.has_red_invalid_selection(self.frame, state.active_dice)
                             if not (
                                 not final_sel
@@ -825,10 +834,9 @@ class CubeDuelBattleTask(TriggerTask):
                                 and decision.expected_turn_score > 0
                                 and abs(cur_score - decision.expected_turn_score) <= 5
                                 and not cur_red
-                                and "未选中" not in cur_hint
                             ):
                                 self.log_info(
-                                    f"[选骰安全拦截] 补点后实际选中={sorted(final_sel)} 仍与目标={sorted(target_set)} 不一致，禁止盲目重投，等待下一帧重算"
+                                    f"[选骰安全拦截] 补点后实际选中={sorted(final_sel)} != 目标={sorted(target_set)} (实测分={cur_score}, 目标分={decision.expected_turn_score})，禁止盲目操作，等待下一帧重算"
                                 )
                                 return False
 
@@ -859,7 +867,17 @@ class CubeDuelBattleTask(TriggerTask):
 
         no_combo_hint = _ocr_text(self, BattleRegions.NO_COMBO_HINT)
         has_red_invalid = self._recognizer.has_red_invalid_selection(getattr(self, "frame", None), state.active_dice)
-        has_invalid_warning = ("未选中任何得分组合" in no_combo_hint) or ("未选中" in no_combo_hint) or has_red_invalid
+        # "当前未选中任何得分组合" is a ~1.5s fading toast: if live_score cleanly increased above state.turn_score
+        # with no coral-red invalid border, the toast is stale from an earlier click and must NOT reject a valid pick!
+        score_rose_cleanly = (
+            live_score is not None
+            and live_score > state.turn_score
+            and not has_red_invalid
+        )
+        has_invalid_warning = has_red_invalid or (
+            (("未选中任何得分组合" in no_combo_hint) or ("未选中" in no_combo_hint))
+            and not score_rose_cleanly
+        )
         # Note: under 灵药徽记, picking a single Elixir die deals direct damage with +0 score (valid GREEN highlight!),
         # so do NOT flag unchanged score as invalid when picking Elixir pip(s) without red border / warning!
         is_elixir_zero_score_pick = (
