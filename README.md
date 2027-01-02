@@ -62,10 +62,17 @@ _✨ OK-WW「命运博弈」插件 · 方块对决自动对局托管 / 全徽记
 
 ## 💿 安装
 
+### ⭐ 推荐方式：通过 OK-WW 插件工坊一键下载安装
+
+最省心的方式是使用统一管理器 **[OK-WW 插件工坊 (`ok-plugin-workshop`)](https://github.com/Ryshcyn/ok-plugin-workshop)**：
+
+1. 按 [ok-plugin-workshop](https://github.com/Ryshcyn/ok-plugin-workshop) 说明安装插件工坊（支持在线插件商店、GitHub 代理加速、一键更新与侧边栏收纳）。
+2. 打开 OK-WW 左侧 **「插件工坊」→「插件商店」**，找到 **「命运博弈」** 一键下载安装，重启 OK-WW 即生效；后续可直接在插件工坊内统一更新。
+
 > **OK-WW v3.8.4 起「插件」页默认隐藏**
 >
 > v3.8.4 把 `working/config.py` 里的 `'plugin'` 设为 `False`，左侧不再创建 Plugins 页。已安装的插件仍会加载，只是没有图形入口安装/更新。
-> - **v3.8.4 及更新**：按下方「手动安装」解压放入 `working\ok_import\ok_cube_duel\` 即可；安装后可直接用插件内的 **「更新插件」** 按钮在线更新。
+> - **v3.8.4 及更新**：推荐通过上方 [OK-WW 插件工坊](https://github.com/Ryshcyn/ok-plugin-workshop) 一键安装，或按下方「手动安装」解压放入 `working\ok_import\ok_cube_duel\`；安装后也可直接用插件内的 **「更新插件」** 按钮在线更新。
 > - **v3.8.3 及更早**（或手动恢复 Plugins 页）：可通过 Plugins 页 **Add from GitHub** / **Add from ZIP** 安装。
 
 ### 懒人方式：AI Agent 一键安装（Antigravity / Claude Code / Cursor / Codex 等）
@@ -81,7 +88,7 @@ _✨ OK-WW「命运博弈」插件 · 方块对决自动对局托管 / 全徽记
 5. 校验 manifest.json 与 data/ 资产完整后，提醒我重新启动 OK-WW 生效。
 ```
 
-### 推荐方式：手动安装（OK-WW v3.8.4+，无需 Plugins 页）
+### 手动安装（OK-WW v3.8.4+，无需 Plugins 页）
 
 1. 前往 [Releases](https://github.com/Ryshcyn/ok-cube-duel/releases) 下载 `ok-cube-duel-<版本>.zip`。
 2. **完全退出** OK-WW（包括系统托盘）。
