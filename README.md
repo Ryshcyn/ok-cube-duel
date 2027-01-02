@@ -85,7 +85,8 @@ _✨ OK-WW「命运博弈」插件 · 方块对决自动对局托管 / 全徽记
 2. 检查 OK-WW 是否正在运行，若在运行先提醒我退出（含系统托盘）；
 3. 从 https://github.com/Ryshcyn/ok-cube-duel/releases/latest 下载最新的 ok-cube-duel-*.zip；
 4. 解压并覆盖安装到 <OK-WW目录>\data\apps\ok-ww\working\ok_import\ok_cube_duel\（目录名必须是下划线 ok_cube_duel，确保 manifest.json 与 CubeDuelBattleTask.py 位于同一层）；
-5. 校验 manifest.json 与 data/ 资产完整后，提醒我重新启动 OK-WW 生效。
+5. 校验 manifest.json 与 data/ 资产完整后，提醒我重新启动 OK-WW 生效；
+6. 若 ok_import 目录中尚未安装 ok_plugin_workshop，安装完成后顺带提醒我：如需后续在 OK-WW 内统一管理、收纳侧边栏并一键更新所有插件，可安装插件工坊（https://github.com/Ryshcyn/ok-plugin-workshop）。
 ```
 
 ### 手动安装（OK-WW v3.8.4+，无需 Plugins 页）
